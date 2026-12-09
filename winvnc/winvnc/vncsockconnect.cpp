@@ -39,6 +39,8 @@ public:
 
 	// Fields used internally
 	BOOL		m_shutdown;
+	// set by the thread right before it terminates
+	volatile BOOL	m_finished;
 protected:
 	VSocket		*m_socket;
 	vncServer	*m_server;
@@ -55,6 +57,7 @@ BOOL vncSockConnectThread::Init(VSocket *socket, vncServer *server)
 
 	// Start the thread
 	m_shutdown = FALSE;
+	m_finished = FALSE;
 	start_undetached();
 
 	return TRUE;
@@ -108,6 +111,8 @@ void *vncSockConnectThread::run_undetached(void * arg)
 
 	vnclog.Print(LL_STATE, VNCLOG("quitting socket connection thread\n"));
 
+	m_finished = TRUE;
+
 	return NULL;
 }
 
@@ -130,16 +135,25 @@ vncSockConnect::~vncSockConnect()
 	// because Winsock accept semantics are broken
 	((vncSockConnectThread *)m_thread)->m_shutdown = TRUE;
 
-	VSocket socket;
-	if (settings->getIPV6()) {
-		socket.CreateBindConnect("localhost", m_port);
+	// On current Windows versions closing the listening socket makes accept() return immediately,
+	// so give the thread a chance to quit before applying the hack: as nothing is listening any
+	// longer, the connection attempt below blocks for about 2 seconds until it fails.
+	for (int i = 0; i < 50 && !((vncSockConnectThread *)m_thread)->m_finished; i++)
+		Sleep(10);
+
+	if (!((vncSockConnectThread *)m_thread)->m_finished)
+	{
+		VSocket socket;
+		if (settings->getIPV6()) {
+			socket.CreateBindConnect("localhost", m_port);
+		}
+		else {
+			socket.Create();
+			socket.Bind(0);
+			socket.Connect("localhost", m_port);
+		}
+		socket.Close();
 	}
-	else {
-		socket.Create();
-		socket.Bind(0);
-		socket.Connect("localhost", m_port);
-	}
-	socket.Close();
 
 	void *returnval;
 	m_thread->join(&returnval);
