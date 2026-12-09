@@ -492,7 +492,9 @@ VSocket::ShutdownIPV4()
 
 	  shutdown(sock, SD_BOTH);
 	  closesocket(sock);
-//	  sock = INVALID_SOCKET;
+	  // invalidate the closed handle so that it is never used or closed again (it may have been
+	  // assigned to another socket of the process in the meantime)
+	  sock = INVALID_SOCKET;
     }
   return VTrue;
 }
