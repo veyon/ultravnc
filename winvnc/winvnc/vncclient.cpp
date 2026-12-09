@@ -2560,6 +2560,8 @@ vncClientThread::run(void* arg)
 		// undo the pre-emptive blacklist entry — no wrong password was entered.
 		if (!m_client->forceBlacklist && !m_client->authAttempted)
 			m_server->RemAuthHostsBlacklist(m_client->GetClientNameAddress());
+		// the client may have been added to the list of authenticated clients already
+		m_client->StopUpdateThread();
 		m_server->RemoveClient(m_client->GetClientId());
 #ifndef ULTRAVNC_VEYON_SUPPORT
 		if (!fShutdownOrdered) {
@@ -2667,11 +2669,13 @@ vncClientThread::run(void* arg)
 	//adzm 2010-09 - minimize packets. SendExact flushes the queue.
 	if (!m_socket->SendExactQueue((char*)&server_ini, sizeof(server_ini)))
 	{
+		m_client->StopUpdateThread();
 		m_server->RemoveClient(m_client->GetClientId());
 		return;
 	}
 	if (!m_socket->SendExact(desktopname, nNameLength))
 	{
+		m_client->StopUpdateThread();
 		m_server->RemoveClient(m_client->GetClientId());
 		return;
 	}
@@ -5106,10 +5110,7 @@ vncClientThread::run(void* arg)
 	//m_client->DisableProtocol();
 
 	// Finally, it's safe to kill the update thread here
-	if (m_client->m_updatethread) {
-		m_client->m_updatethread->Kill();
-		m_client->m_updatethread->join(NULL);
-	}
+	m_client->StopUpdateThread();
 	// Remove the client from the server
 	// This may result in the desktop and buffer being destroyed
 	// It also guarantees that the client will not be passed further
@@ -5301,6 +5302,9 @@ vncClient::~vncClient()
 {
 	cl_connected = false;
 	vnclog.Print(LL_INTINFO, VNCLOG("~vncClient() executing...\n"));
+
+	// the update thread must not run any longer when the socket etc. get deleted below
+	StopUpdateThread();
 
 #ifdef TEXT_CHAT_SUPPORT
 	// Modif sf@2002 - Text Chat
@@ -5567,18 +5571,44 @@ vncClient::TriggerUpdateThread()
 	// The update thread never dissappears, and this is the only
 	// thread allowed to create it, so this can be done without locking.
 
-	if (!m_updatethread)
+	// In fact this method is also called by other threads (update thread, desktop thread), so never
+	// create or trigger the update thread (again) once the client thread has stopped it - see
+	// StopUpdateThread(), which waits for all threads being in here (m_updateThreadUsers)
+	++m_updateThreadUsers;
+	if (!m_updateThreadStopped)
 	{
-		if (m_server->AreThereMultipleViewers())
-			cl_connected = TRUE;
-		m_updatethread = new vncClientUpdateThread;
-		if (!m_updatethread ||
-			!m_updatethread->Init(this)) {
-			Kill();
+		if (!m_updatethread)
+		{
+			if (m_server->AreThereMultipleViewers())
+				cl_connected = TRUE;
+			m_updatethread = new vncClientUpdateThread;
+			if (!m_updatethread ||
+				!m_updatethread->Init(this)) {
+				Kill();
+			}
 		}
+		if (m_updatethread)
+			m_updatethread->Trigger();
 	}
-	if (m_updatethread)
-		m_updatethread->Trigger();
+	--m_updateThreadUsers;
+}
+
+// Stops the update thread and makes sure that it never gets created again. Has to be called by the
+// client thread before removing the client from the server (which may delete the desktop and its
+// buffers used by the update thread) and before deleting the socket.
+void
+vncClient::StopUpdateThread()
+{
+	// do not hold any lock here, since the threads being waited for may need e.g. the update lock
+	m_updateThreadStopped = true;
+	while (m_updateThreadUsers > 0)
+		Sleep(1);
+
+	// from now on no other thread creates or uses the update thread any longer
+	if (m_updatethread) {
+		m_updatethread->Kill();
+		m_updatethread->join(NULL);
+	}
 }
 
 void

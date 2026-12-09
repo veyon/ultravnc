@@ -36,6 +36,7 @@ typedef SHORT vncClientId;
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include "common/win32_helpers.h"
 
 typedef std::list<vncClientId> vncClientList;
@@ -397,6 +398,7 @@ protected:
 	BOOL SendCursorPosUpdate();
 	BOOL SendLastRect(); // Tight
 	void TriggerUpdateThread();
+	void StopUpdateThread();
 	CARD32 m_state;
 	CARD32 m_value;
 	bool m_want_update_state; 
@@ -550,6 +552,9 @@ protected:
 
 	// Client update transmission thread
 	vncClientUpdateThread *m_updatethread;
+	// set by StopUpdateThread() / number of threads being in TriggerUpdateThread()
+	std::atomic<bool>	m_updateThreadStopped{false};
+	std::atomic<int>	m_updateThreadUsers{0};
 
 	// Requested update region & requested flag
 	rfb::Region2D	m_incr_rgn;
