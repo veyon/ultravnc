@@ -229,13 +229,8 @@ vncServer::ShutdownServer()
 	if (m_impersonationtoken)
 		CloseHandle(m_impersonationtoken);
 
-	// Remove any active clients!
-	KillAuthClients();
-	KillUnauthClients();
-
-	// Wait for all the clients to die
-	WaitUntilAuthEmpty();
-	WaitUntilUnauthEmpty();
+	// Remove any active clients and wait for all of them to die
+	StopClients();
 
 	// Don't free the desktop until no KillClient is likely to free it
 	{	omni_mutex_lock l(m_desktopLock, 12);
@@ -313,6 +308,11 @@ vncClientId vncServer::AddClient(VSocket* socket, BOOL auth, BOOL shared, int ca
 	vnclog.Print(LL_STATE, VNCLOG("AddClient() started\n"));
 	vncClient* client;
 	omni_mutex_lock l(m_clientsLock, 13);
+	if (m_shuttingDown) {
+		vnclog.Print(LL_INTINFO, VNCLOG("server shutting down - rejecting client\n"));
+		delete socket;
+		return -1;
+	}
 	vncClientId clientid = m_nextid;
 	do {
 		clientid = (clientid + 1) % MAX_CLIENTS;
@@ -457,6 +457,13 @@ vncServer::Authenticated(vncClientId clientid)
 	omni_mutex_lock l2(m_clientsLock, 15);
 	vncClient* client = NULL;
 
+	if (m_shuttingDown)
+	{
+		// the client stays in the unauthenticated list and removes itself when its thread exits
+		vnclog.Print(LL_INTINFO, VNCLOG("server shutting down - not authenticating client\n"));
+		return FALSE;
+	}
+
 	// Search the unauthenticated client list
 	for (i = m_unauthClients.begin(); i != m_unauthClients.end(); i++)
 	{
@@ -587,9 +594,10 @@ vncServer::KillClient(vncClientId clientid)
 			vnclog.Print(LL_INTINFO, VNCLOG("killing unauth client\n"));
 
 			// Ask the client to die
+			// only close its socket: the client thread is still running and deletes the
+			// client itself when it exits (deleting it here led to use-after-free crashes)
 			vncClient* client = GetClient(clientid);
-			client->Kill(true);
-			delete client;
+			client->Kill();
 			done = TRUE;
 			break;
 		}
@@ -692,6 +700,26 @@ bool vncServer::singleExtendRequested()
 		if (GetClient(*i)->singleExtendRequested())return true;
 	}
 	return false;
+}
+
+// Disconnects all clients and waits until their threads have removed them from the server. No client
+// can be added or get authenticated any longer afterwards. As the last authenticated client deletes
+// the desktop when being removed, the desktop is gone afterwards as well.
+void
+vncServer::StopClients()
+{
+	// no client may move from the unauthenticated to the authenticated list from now on, otherwise it
+	// could pass both WaitUntil*Empty() calls below and keep using the desktop deleted afterwards
+	{
+		omni_mutex_lock l(m_clientsLock, 20);
+		m_shuttingDown = true;
+	}
+
+	KillAuthClients();
+	KillUnauthClients();
+
+	WaitUntilAuthEmpty();
+	WaitUntilUnauthEmpty();
 }
 
 void
@@ -840,8 +868,9 @@ vncServer::KillUnauthClients()
 	// Tell all the authorised clients to die!
 	for (i = m_unauthClients.begin(); i != m_unauthClients.end(); i++) {
 		vnclog.Print(LL_INTINFO, VNCLOG("killing unauth client\n"));
-		GetClient(*i)->Kill(true);
-		delete GetClient(*i);
+		// only close its socket: the client thread is still running and deletes the client itself
+		// when it exits (deleting it here led to use-after-free crashes e.g. when shutting down)
+		GetClient(*i)->Kill();
 	}
 	vnclog.Print(LL_INTINFO, VNCLOG("KillUnauthClients() done\n"));
 }

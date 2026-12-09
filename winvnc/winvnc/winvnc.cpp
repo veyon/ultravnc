@@ -1365,6 +1365,11 @@ DWORD WINAPI imp_desktop_thread(LPVOID lpParam)
 		if (WAIT_OBJECT_0 == result)
 		{
 			ResetEvent(hShutdownEvent);
+			// Stop accepting connections and disconnect all clients in an orderly manner _before_
+			// setting fShutdownOrdered: this flag makes the desktop and its threads tear themselves
+			// down immediately while client threads are still using the desktop and its buffers.
+			server->KillSockConnect();
+			server->StopClients();
 			fShutdownOrdered = true;
 		}
 	}

@@ -98,6 +98,7 @@ public:
 	virtual UINT UnauthClientCount();
 
 	virtual void KillAuthClients();
+	virtual void StopClients();
 	virtual void ListAuthClients(HWND hListBox);
 	virtual void WaitUntilAuthEmpty();
 
@@ -348,6 +349,8 @@ protected:
 	omni_mutex			m_desktopLock;
 	// Signal set when a client removes itself
 	omni_condition		*m_clientquitsig;
+	// set by ShutdownServer() so that no client gets authenticated while the clients are killed
+	bool				m_shuttingDown = false;
 	// Set of windows to send notifications to
 	vncNotifyList		m_notifyList;
 
