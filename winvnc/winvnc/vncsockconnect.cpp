@@ -87,14 +87,18 @@ void *vncSockConnectThread::run_undetached(void * arg)
 
 			vnclog.Print(LL_LOGSCREEN, "connection from %s", new_socket->GetPeerName(true));
 			vnclog.Print(LL_CLIENTS, VNCLOG("accepted connection from %s\n"), new_socket->GetPeerName(true));
-			if (!m_shutdown && !fShutdownOrdered) 
+			if (!m_shutdown && !fShutdownOrdered)
+			{
+				// the server (i.e. the new client or AddClient() itself on failure) owns and deletes
+				// the socket from now on, so never touch it here again - otherwise it gets deleted
+				// twice if the shutdown is requested while or after the client has been added
 				m_server->AddClient(new_socket, FALSE, FALSE,NULL,false);
+				new_socket = NULL;
+			}
 		}
 
 		if (m_shutdown || fShutdownOrdered) 
 		{
-			delete new_socket;
-			new_socket = NULL;
 			break;
 		}
 		
