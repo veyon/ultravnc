@@ -20,8 +20,10 @@
 
 
 #include "ClientConnection.h"
+#include "ViewerBounds.h"
 #include "SessionDialog.h"
 #include "AuthDialog.h"
+#include "CredentialManager.h"
 #include "AboutBox.h"
 #include "LowLevelHook.h"
 
@@ -54,6 +56,10 @@ extern "C" {
 #include "display.h"
 #include "Snapshot.h"
 #include <commctrl.h>
+
+#ifndef WM_MOUSEHWHEEL
+#define WM_MOUSEHWHEEL 0x020E
+#endif
 #include <shellapi.h>
 #include <lmaccess.h>
 #include <lmat.h>
@@ -62,6 +68,7 @@ extern "C" {
 using namespace helper;
 
 #include "UltraVNCHelperFunctions.h"
+#include "rfb/HighResolutionWheel.h"
 extern HINSTANCE m_hInstResDLL;
 
 // [v1.0.2-jp1 fix]
@@ -69,9 +76,9 @@ extern HINSTANCE m_hInstResDLL;
 
 #define INITIALNETBUFSIZE 4096
 #ifdef _XZ
-#define MAX_ENCODINGS (LASTENCODING+67)
+#define MAX_ENCODINGS (LASTENCODING+68)
 #else
-#define MAX_ENCODINGS (LASTENCODING+52)
+#define MAX_ENCODINGS (LASTENCODING+53)
 #endif
 #define VWR_WND_CLASS_NAME _T("VNCviewer")
 #define VWR_WND_CLASS_NAME_VIEWER _T("VNCviewerwindow")
@@ -398,6 +405,7 @@ void ClientConnection::Init(VNCviewerApp *pApp)
 	m_ms_user[0] = '\0';    // act: add msuser storage
 	m_cmdlnUser[0] = '\0'; // act: add user option on command line
 	m_clearPasswd[0] = '\0'; // Modif sf@2002
+	m_usedSavedVncPassword = false;
 	// static window
 	m_BytesSend=0;
 	m_BytesRead=0;
@@ -419,6 +427,8 @@ void ClientConnection::Init(VNCviewerApp *pApp)
 	m_LastSentTick = 0;
 	m_bKillThread = false;
 	m_running = false;
+	m_wheelGeneration = 0;
+	m_wheelConnectionActive = false;
 	m_pendingFormatChange = false;
 
 	// sf@2002 - v1.1.2 - Data Stream Modification Plugin handling
@@ -761,6 +771,7 @@ void ClientConnection::Run()
 // sf@2007 - Autoreconnect
 void ClientConnection::DoConnection(bool reconnect)
 {
+	ResetWheelInput();
 	omni_mutex_lock l(m_bitmapdcMutex);
 	if (m_pDSMPlugin->IsEnabled())
 	{
@@ -810,6 +821,11 @@ void ClientConnection::DoConnection(bool reconnect)
 	SetupPixelFormat();
 
     SetFormatAndEncodings();
+
+	{
+		omni_mutex_lock lock(m_wheelMutex);
+		m_wheelConnectionActive = true;
+	}
 
 	reconnectcounter=m_reconnectcounter;
 
@@ -885,7 +901,7 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 {
 	if (ultra)
 	{
-		int nr_buttons = 14;
+		int nr_buttons = 15;
 		TBADDBITMAP tbab;
 		TBBUTTON tbButtons []=
 		{
@@ -903,8 +919,9 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 			{11,ID_BUTTON_SW,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,11},
 			{12,ID_BUTTON_DESKTOP,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,12},
 			{13,ID_BUTTON_TEXTCHAT,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,13},
+			{14,ID_BUTTON_TYPECLIP,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,14},
 		};
-		static wchar_t*szTips[14] =
+		static wchar_t*szTips[15] =
 		{
 				sz_L2,
 				sz_L3,
@@ -920,6 +937,7 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 				sz_L13,
 				sz_L14,
 				sz_L15,
+			L"Type clipboard as keystrokes (Ctrl+Alt+Shift+V)",
 		};
 		int stdidx;
 		HWND m_hwndTT;
@@ -1127,7 +1145,8 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 	}
 	else
 	{
-		int nr_buttons=9;
+		int nr_buttons=10;
+		int nr_bitmaps=15; // the icon strip, not the button count
 		TBADDBITMAP tbab;
 		TBBUTTON tbButtons []=
 		{
@@ -1140,8 +1159,9 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 			{6,ID_BUTTON_INFO,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,6},
 			{7,ID_BUTTON_END,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,7},
 			{8,ID_BUTTON_DBUTTON,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,8},
+			{14,ID_BUTTON_TYPECLIP,TBSTATE_ENABLED,TBSTYLE_BUTTON,0L,9},
 		};
-		static wchar_t *szTips[9] =
+		static wchar_t *szTips[10] =
 		{
 			sz_L2,
 				sz_L3,
@@ -1152,6 +1172,7 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 				sz_L8,
 				sz_L9,
 				sz_L10,
+			L"Type clipboard as keystrokes (Ctrl+Alt+Shift+V)",
 		};
 		int stdidx;
 		HWND m_hwndTT;
@@ -1172,7 +1193,7 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 				//,WS_CHILD|WS_BORDER|WS_VISIBLE|TBSTYLE_TOOLTIPS|TBSTYLE_WRAPABLE|TB_AUTOSIZE
 				,WS_CHILD | TBSTYLE_WRAPABLE | WS_VISIBLE |TBSTYLE_TOOLTIPS |CCS_NORESIZE | TBSTYLE_FLAT | TBSTYLE_TRANSPARENT
 				,IDR_TOOLBAR
-				,nr_buttons
+				,nr_bitmaps
 				,(HINSTANCE)m_hInstResDLL
 				,IDB_BITMAPs
 				,(LPCTBBUTTON)&tbButtons
@@ -1190,7 +1211,7 @@ void ClientConnection::CreateButtons(BOOL mini,BOOL ultra)
 				//,WS_CHILD|WS_BORDER|WS_VISIBLE|TBSTYLE_TOOLTIPS|TBSTYLE_WRAPABLE|TB_AUTOSIZE
 				,WS_CHILD | TBSTYLE_WRAPABLE | WS_VISIBLE |TBSTYLE_TOOLTIPS |CCS_NORESIZE | TBSTYLE_FLAT | TBSTYLE_TRANSPARENT
 				,IDR_TOOLBAR
-				,nr_buttons
+				,nr_bitmaps
 				,(HINSTANCE)m_hInstResDLL
 				,IDB_BITMAPl
 				,(LPCTBBUTTON)&tbButtons
@@ -1569,6 +1590,9 @@ void ClientConnection::CreateDisplay()
 			AppendMenu(m_hPopupMenuKeyboard, MF_STRING, ID_CONN_ALTUP,		_T("Alt+Up"));
 		}
 		AppendMenu(hsysmenu, MF_POPUP, (UINT_PTR)m_hPopupMenuKeyboard, _T("Keyboard"));
+		// Top level of the window menu, so the Ctrl+Alt+Shift+V accelerator
+		// arrives as WM_SYSCOMMAND like the other window-menu commands.
+		AppendMenu(hsysmenu, MF_STRING, ID_CONN_TYPECLIPBOARD, _T("Type Clipboard as Keystrokes	Ctrl+Alt+Shift+V"));
 
 		// group connection options together
 		AppendMenu(hsysmenu, MF_SEPARATOR, NULL, NULL);
@@ -1579,6 +1603,7 @@ void ClientConnection::CreateDisplay()
 		AppendMenu(hsysmenu, MF_STRING, ID_NEWCONN,			_T("New Connection"));
 		AppendMenu(hsysmenu, MF_STRING | (m_serverInitiated ? MF_GRAYED : 0),
 			ID_CONN_SAVE_AS,	_T("Save As"));
+		AppendMenu(hsysmenu, MF_STRING, ID_CLEAR_SAVED_PASSWORD, _T("Clear Saved Password"));
 	}
     AppendMenu(hsysmenu, MF_SEPARATOR, NULL, NULL);
 	AppendMenu(hsysmenu, MF_STRING, IDD_APP_ABOUT,		_T("About"));
@@ -1630,6 +1655,14 @@ void ClientConnection::UpdateMenuItems()
 	CheckMenuItem(hsysmenu,
 				  ID_VIEWONLYTOGGLE,
 				  MF_BYCOMMAND | (m_opts->m_ViewOnly ? MF_CHECKED :MF_UNCHECKED));
+
+	EnableMenuItem(hsysmenu,
+				   ID_CONN_TYPECLIPBOARD,
+				   m_opts->m_ViewOnly ? MF_DISABLED : MF_ENABLED);
+
+	if (m_hwndTB)
+		SendMessage(m_hwndTB, TB_ENABLEBUTTON, (WPARAM)ID_BUTTON_TYPECLIP,
+		            MAKELONG(!m_opts->m_ViewOnly, 0));
 
 	// display menu
 	CheckMenuItem(m_hPopupMenuDisplay,
@@ -2872,7 +2905,7 @@ void ClientConnection::NegotiateProxy()
 	_tcscat_s(tmphost,_T(":"));
 	_tcscat_s(tmphost, MAX_HOST_NAME_LEN, _itow(m_port,tmphost2, 10));
 	}
-	{ char _tmpA[MAX_HOST_NAME_LEN]; WideCharToMultiByte(CP_UTF8,0,tmphost,-1,_tmpA,MAX_HOST_NAME_LEN,NULL,NULL); WriteExactProxy(_tmpA,MAX_HOST_NAME_LEN); }
+	{ char _tmpA[MAX_HOST_NAME_LEN] = {0}; WideCharToMultiByte(CP_UTF8,0,tmphost,-1,_tmpA,MAX_HOST_NAME_LEN,NULL,NULL); WriteExactProxy(_tmpA,MAX_HOST_NAME_LEN); }
 
 	vnclog.Print(0, _T("Connected to RFB server, using protocol version %d.%d\n"),
 		rfbProtocolMajorVersion, m_minorVersion);
@@ -2930,6 +2963,7 @@ void ClientConnection::Authenticate(std::vector<CARD32>& current_auth)
 				case rfbUltraVNC_SecureVNCPluginAuth_new:
 				case rfbUltraVNC_SCPrompt: // adzm 2010-10				
 				case rfbUltraVNC_SessionSelect:
+				case rfbUltraVNC_MsLogonIVAuth:
 				case rfbUltraVNC_MsLogonIIIAuth:
 				case rfbUltraVNC_MsLogonIIAuth:
 				case rfbVeNCypt:
@@ -2952,6 +2986,7 @@ void ClientConnection::Authenticate(std::vector<CARD32>& current_auth)
 				auth_priority.push_back(rfbUltraVNC_SCPrompt); // adzm 2010-10	
 				auth_priority.push_back(rfbClientInitExtraMsgSupport);
 				auth_priority.push_back(rfbUltraVNC_SessionSelect);
+				auth_priority.push_back(rfbUltraVNC_MsLogonIVAuth);  // Prefer AEAD version
 				auth_priority.push_back(rfbUltraVNC_MsLogonIIIAuth);  // Prefer secure X25519 version
 			auth_priority.push_back(rfbUltraVNC_MsLogonIIAuth);  // Fallback to legacy 31-bit DH
 				auth_priority.push_back(rfbVeNCypt);
@@ -3091,6 +3126,14 @@ void ClientConnection::Authenticate(std::vector<CARD32>& current_auth)
 		}
 		AuthMsLogonIII();
 		break;
+	case rfbUltraVNC_MsLogonIVAuth:
+		vnclog.Print(0, _T("Using secure MS-Logon IV (X25519 + XChaCha20-Poly1305)\n"));
+		if (!m_pIntegratedPluginInterface) {
+			vnclog.Print(0, _T("WARNING: MS-Logon IV secures authentication, but VNC session data is UNENCRYPTED\n"));
+			vnclog.Print(0, _T("         Use RSA-AES plugin for full session encryption on untrusted networks\n"));
+		}
+		AuthMsLogonIV();
+		break;
 	case rfbUltraVNC_SecureVNCPluginAuth:
 		if (bSecureVNCPluginActive) {
 			vnclog.Print(0, _T("Cannot layer multiple SecureVNC plugin authentication schemes\n"), authScheme);
@@ -3153,6 +3196,21 @@ void ClientConnection::Authenticate(std::vector<CARD32>& current_auth)
 	case rfbVncAuthFailedEx:
 		vnclog.Print(0, _T("VNC authentication failed!"));
 		if (m_hwndStatus)SetDlgItemTextW(m_hwndStatus,IDC_STATUS,sz_L56);
+
+		if (m_usedSavedVncPassword)
+		{
+			wchar_t msg[512];
+			_snwprintf_s(msg, _countof(msg), _TRUNCATE,
+				L"Authentication failed for %s:%d.\n\nDo you want to remove the saved credentials from Credential Manager?",
+				m_host, m_port);
+			if (MessageBoxW(m_hwndMain, msg, L"UltraVNC Viewer - Authentication", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+			{
+				CredentialManager::DeleteVncPassword(m_host, m_port);
+				CredentialManager::DeleteMsLogonPassword(m_host, m_port);
+				vnclog.Print(0, _T("Removed saved credentials from Credential Manager for %s:%d\n"), m_host, m_port);
+			}
+		}
+
 		if (m_minorVersion >= 7 || authResult == rfbVncAuthFailedEx) {
 			vnclog.Print(0, _T("VNC authentication failed! Extended information available."));
 			//adzm 2010-05-11 - Send an explanatory message for the failure (if any)
@@ -3470,7 +3528,7 @@ void ClientConnection::AuthMsLogonII()
 {
 	vnclog.Print(0, _T("SECURITY WARNING: MS-Logon II uses weak 31-bit DH - credentials vulnerable to eavesdropping\n"));
 	char gen[8], mod[8], pub[8], resp[8];
-	char user[256], passwd[64];
+	char user[256] = {0}, passwd[64] = {0};
 	unsigned char key[8];
 
 //act: clearPasswd must NOT be cleared, because of use of user command line
@@ -3509,17 +3567,36 @@ void ClientConnection::AuthMsLogonII()
 	}
 	else
 	{
-	AuthDialog ad;
-	ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
-	// adzm 2010-10 - RFB3.8 - the 'MS-Logon' param woudl always be true here
-	if (ad.DoDialog(dtUserPass, m_host, m_port)) {
-		strncpy_s(passwd, 256, ad.m_passwd, 63); passwd[63]='\0';
-		strncpy_s(user, 256, ad.m_user, 254);
-		vncEncryptPasswdMs(m_encPasswdMs, passwd);
-		strcpy_s(m_ms_user, user);
-	} else {
-		QuietException_helper(sz_L54);
-	}
+		// Try Windows Credential Manager first
+		char savedDomain[256] = {0};
+		m_usedSavedVncPassword = CredentialManager::ReadMsLogonPassword(m_host, m_port, savedDomain, 256,
+			user, sizeof(user), passwd, sizeof(passwd));
+		if (m_usedSavedVncPassword)
+		{
+			vnclog.Print(0, _T("Using saved MS-Logon credentials from Credential Manager for %s:%d\n"), m_host, m_port);
+			vncEncryptPasswdMs(m_encPasswdMs, passwd);
+			strcpy_s(m_ms_user, user);
+		}
+		else
+		{
+			AuthDialog ad;
+			ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
+			// adzm 2010-10 - RFB3.8 - the 'MS-Logon' param woudl always be true here
+			if (ad.DoDialog(dtUserPass, m_host, m_port)) {
+				strncpy_s(passwd, _countof(passwd), ad.m_passwd, 63); passwd[63]='\0';
+				strncpy_s(user, _countof(user), ad.m_user, 254);
+				vncEncryptPasswdMs(m_encPasswdMs, passwd);
+				strcpy_s(m_ms_user, user);
+
+				if (ad.m_savePassword)
+				{
+					CredentialManager::WriteMsLogonPassword(m_host, m_port, "", user, passwd);
+					vnclog.Print(0, _T("MS-Logon credentials saved to Credential Manager for %s:%d\n"), m_host, m_port);
+				}
+			} else {
+				QuietException_helper(sz_L54);
+			}
+		}
 	//user = domain + "\\" + user;
 	}
 	vncEncryptBytes2((unsigned char*) user, sizeof(user), key);
@@ -3587,10 +3664,24 @@ void ClientConnection::AuthMsLogonI()
 	}
 	else
 	{
-		AuthDialog ad;
-		ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
-		///////////////ppppppppppppppppppppppppppppppppppppppppp // adzm 2010-10 - what?
-		if (ad.DoDialog(dtUserPassNotEncryption, m_host, m_port))
+		// Try Windows Credential Manager first
+		m_usedSavedVncPassword = CredentialManager::ReadMsLogonPassword(m_host, m_port, domain, sizeof(domain),
+			user, sizeof(user), passwd, sizeof(passwd));
+		if (m_usedSavedVncPassword)
+		{
+			vnclog.Print(0, _T("Using saved MS-Logon I credentials from Credential Manager for %s:%d\n"), m_host, m_port);
+			if (m_ms_logon_I_legacy)
+			{
+				vncEncryptPasswdMs(m_encPasswdMs, passwd);
+				strcpy_s(m_ms_user, user);
+			}
+		}
+		else
+		{
+			AuthDialog ad;
+			ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
+			///////////////ppppppppppppppppppppppppppppppppppppppppp // adzm 2010-10 - what?
+			if (ad.DoDialog(dtUserPassNotEncryption, m_host, m_port))
 		{
 //					flash = new BmpFlasher;
 			strncpy_s(passwd, 256, ad.m_passwd, 254);
@@ -3612,12 +3703,19 @@ void ClientConnection::AuthMsLogonI()
 				vncEncryptPasswdMs(m_encPasswdMs, passwd);
 				strcpy_s(m_ms_user, user);
 			}
+
+			if (ad.m_savePassword)
+			{
+				CredentialManager::WriteMsLogonPassword(m_host, m_port, domain, user, passwd);
+				vnclog.Print(0, _T("MS-Logon I credentials saved to Credential Manager for %s:%d\n"), m_host, m_port);
+			}
 		}
 		else
 		{
 //					if (flash) {flash->Killflash();}
 			QuietException_helper(sz_L54);
 		}
+	}
 	}
 
 	// sf@2002
@@ -3648,8 +3746,9 @@ void ClientConnection::AuthMsLogonI()
 	}
 }
 
-// MS-Logon III: X25519 + AES-256-GCM (replaces weak 31-bit DH from MS-Logon II)
-// This provides 128-bit security vs ~31-bit in the legacy implementation (FINDING-002)
+// MS-Logon III: X25519 key exchange, but credentials are still encrypted with
+// DES-CBC (vncEncryptBytes2) using the first 8 bytes of the derived key.
+// Prefer MS-Logon IV (XChaCha20-Poly1305 AEAD) when the server offers it.
 void ClientConnection::AuthMsLogonIII()
 {
 	// X25519 key exchange
@@ -3659,7 +3758,7 @@ void ClientConnection::AuthMsLogonIII()
 	unsigned char shared_secret[crypto_scalarmult_BYTES];
 	
 	// Credentials buffers
-	char user[256], passwd[64];
+	char user[256] = {0}, passwd[64] = {0};
 	
 	// Generate X25519 keypair
 	if (crypto_box_keypair(client_pk, client_sk) != 0) {
@@ -3704,21 +3803,40 @@ void ClientConnection::AuthMsLogonIII()
 	}
 	else
 	{
-		AuthDialog ad;
-		ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
-		if (ad.DoDialog(dtUserPass, m_host, m_port)) {
-			strncpy_s(passwd, _countof(passwd), ad.m_passwd, 63); passwd[63] = '\0';
-			strncpy_s(user, _countof(user), ad.m_user, 254);
+		// Try Windows Credential Manager first
+		char savedDomain[256] = {0};
+		m_usedSavedVncPassword = CredentialManager::ReadMsLogonPassword(m_host, m_port, savedDomain, 256,
+			user, sizeof(user), passwd, sizeof(passwd));
+		if (m_usedSavedVncPassword)
+		{
+			vnclog.Print(0, _T("Using saved MS-Logon III credentials from Credential Manager for %s:%d\n"), m_host, m_port);
 			vncEncryptPasswdMs(m_encPasswdMs, passwd);
 			strcpy_s(m_ms_user, user);
 		}
-		else {
-			QuietException_helper(sz_L54);
+		else
+		{
+			AuthDialog ad;
+			ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
+			if (ad.DoDialog(dtUserPass, m_host, m_port)) {
+				strncpy_s(passwd, _countof(passwd), ad.m_passwd, 63); passwd[63] = '\0';
+				strncpy_s(user, _countof(user), ad.m_user, 254);
+				vncEncryptPasswdMs(m_encPasswdMs, passwd);
+				strcpy_s(m_ms_user, user);
+
+				if (ad.m_savePassword)
+				{
+					CredentialManager::WriteMsLogonPassword(m_host, m_port, "", user, passwd);
+					vnclog.Print(0, _T("MS-Logon III credentials saved to Credential Manager for %s:%d\n"), m_host, m_port);
+				}
+			}
+			else {
+				QuietException_helper(sz_L54);
+			}
 		}
 	}
 	
-	// Encrypt credentials using AES-256-CFB (compatible with both sides)
-	// For production, AES-256-GCM would be preferred for authentication
+	// Encrypt credentials with DES-CBC (legacy wire format; key truncated to 8 bytes).
+	// MS-Logon IV replaces this with XChaCha20-Poly1305 AEAD.
 	unsigned char key[8];
 	memcpy(key, aes_key, 8);  // Use first 8 bytes for compatibility with existing encryption
 	vncEncryptBytes2((unsigned char*)user, sizeof(user), key);
@@ -3730,6 +3848,120 @@ void ClientConnection::AuthMsLogonIII()
 	// Clean up
 	sodium_memzero(aes_key, sizeof(aes_key));
 	sodium_memzero(key, sizeof(key));
+}
+
+// MS-Logon IV: X25519 key exchange + XChaCha20-Poly1305 AEAD on credentials.
+// Wire format: server_pk(32) -> client_pk(32) -> user_ct(256+16) -> passwd_ct(64+16).
+// Key and per-message nonces are derived from the shared secret, so nothing
+// extra travels on the wire beyond the ciphertexts and their tags.
+void ClientConnection::AuthMsLogonIV()
+{
+	// X25519 key exchange
+	unsigned char client_pk[crypto_scalarmult_BYTES];
+	unsigned char client_sk[crypto_scalarmult_BYTES];
+	unsigned char server_pk[crypto_scalarmult_BYTES];
+	unsigned char shared_secret[crypto_scalarmult_BYTES];
+
+	// Credentials buffers
+	char user[256] = {0}, passwd[64] = {0};
+
+	// Generate X25519 keypair
+	if (crypto_box_keypair(client_pk, client_sk) != 0) {
+		throw ErrorException(L"Failed to generate X25519 keypair");
+	}
+
+	// Read server public key
+	ReadExact((char*)server_pk, sizeof(server_pk));
+
+	// Compute shared secret
+	if (crypto_scalarmult(shared_secret, client_sk, server_pk) != 0) {
+		throw ErrorException(L"X25519 key exchange failed");
+	}
+
+	// Send client public key
+	WriteExact((char*)client_pk, sizeof(client_pk));
+
+	// Derive AEAD key and per-message nonces from the shared secret
+	unsigned char enc_key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
+	unsigned char nonce_user[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
+	unsigned char nonce_pass[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
+	crypto_generichash(enc_key, sizeof(enc_key),
+		(const unsigned char*)"uvnc-mslogon4-key", 17, shared_secret, sizeof(shared_secret));
+	crypto_generichash(nonce_user, sizeof(nonce_user),
+		(const unsigned char*)"uvnc-mslogon4-user", 18, shared_secret, sizeof(shared_secret));
+	crypto_generichash(nonce_pass, sizeof(nonce_pass),
+		(const unsigned char*)"uvnc-mslogon4-passwd", 20, shared_secret, sizeof(shared_secret));
+
+	// Zero out shared secret
+	sodium_memzero(shared_secret, sizeof(shared_secret));
+	sodium_memzero(client_sk, sizeof(client_sk));
+
+	// Get credentials (same flow as MS-Logon II/III)
+	if ((strlen(m_cmdlnUser) > 0) && (strlen(m_pApp->m_options.m_clearPassword) > 0) && !m_pApp->m_options.m_NoMoreCommandLineUserPassword)
+	{
+		vnclog.Print(0, _T("Command line MS-Logon IV.\n"));
+		strncpy_s(m_clearPasswd, _countof(m_clearPasswd), m_pApp->m_options.m_clearPassword, _TRUNCATE);
+		strncpy_s(passwd, _countof(passwd), m_clearPasswd, _TRUNCATE);
+		strncpy_s(user, _countof(user), m_cmdlnUser, _TRUNCATE);
+		vncEncryptPasswdMs(m_encPasswdMs, passwd);
+		strcpy_s(m_ms_user, user);
+	}
+	else if (strlen((const char*)m_encPasswdMs) > 0)
+	{
+		char* pw = vncDecryptPasswdMs(m_encPasswdMs);
+		strcpy_s(passwd, pw);
+		free(pw);
+		strcpy_s(user, m_ms_user);
+	}
+	else
+	{
+		// Try Windows Credential Manager first
+		char savedDomain[256] = {0};
+		m_usedSavedVncPassword = CredentialManager::ReadMsLogonPassword(m_host, m_port, savedDomain, 256,
+			user, sizeof(user), passwd, sizeof(passwd));
+		if (m_usedSavedVncPassword)
+		{
+			vnclog.Print(0, _T("Using saved MS-Logon IV credentials from Credential Manager for %s:%d\n"), m_host, m_port);
+			vncEncryptPasswdMs(m_encPasswdMs, passwd);
+			strcpy_s(m_ms_user, user);
+		}
+		else
+		{
+			AuthDialog ad;
+			ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
+			if (ad.DoDialog(dtUserPass, m_host, m_port)) {
+				strncpy_s(passwd, _countof(passwd), ad.m_passwd, 63); passwd[63] = '\0';
+				strncpy_s(user, _countof(user), ad.m_user, 254);
+				vncEncryptPasswdMs(m_encPasswdMs, passwd);
+				strcpy_s(m_ms_user, user);
+
+				if (ad.m_savePassword)
+				{
+					CredentialManager::WriteMsLogonPassword(m_host, m_port, "", user, passwd);
+					vnclog.Print(0, _T("MS-Logon IV credentials saved to Credential Manager for %s:%d\n"), m_host, m_port);
+				}
+			}
+			else {
+				QuietException_helper(sz_L54);
+			}
+		}
+	}
+
+	// Encrypt credentials with XChaCha20-Poly1305 AEAD (ciphertext + 16-byte tag)
+	unsigned char user_ct[256 + crypto_aead_xchacha20poly1305_ietf_ABYTES];
+	unsigned char passwd_ct[64 + crypto_aead_xchacha20poly1305_ietf_ABYTES];
+	crypto_aead_xchacha20poly1305_ietf_encrypt(user_ct, NULL,
+		(const unsigned char*)user, sizeof(user), NULL, 0, NULL, nonce_user, enc_key);
+	crypto_aead_xchacha20poly1305_ietf_encrypt(passwd_ct, NULL,
+		(const unsigned char*)passwd, sizeof(passwd), NULL, 0, NULL, nonce_pass, enc_key);
+
+	WriteExactQueue((char*)user_ct, sizeof(user_ct));
+	WriteExact((char*)passwd_ct, sizeof(passwd_ct));
+
+	// Clean up
+	sodium_memzero(enc_key, sizeof(enc_key));
+	sodium_memzero(user, sizeof(user));
+	sodium_memzero(passwd, sizeof(passwd));
 }
 
 void ClientConnection::AuthVnc()
@@ -3760,25 +3992,43 @@ void ClientConnection::AuthVnc()
 	}
 	else
 	{
-		AuthDialog ad;
-		ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
-		if (ad.DoDialog(dtPass, m_host, m_port))
+		// Try Windows Credential Manager first
+		m_usedSavedVncPassword = CredentialManager::ReadVncPassword(m_host, m_port, passwd, 256);
+		if (m_usedSavedVncPassword)
 		{
-			strcpy_s(passwd, 256, ad.m_passwd);
-			if (strlen(passwd) == 0)
-			{
-				vnclog.Print(0, _T("Password had zero length\n"));
-				throw WarningException(sz_L53);
-			}
+			vnclog.Print(0, _T("Using saved password from Credential Manager for %s:%d\n"), m_host, m_port);
 			if (strlen(passwd) > 8)
-			{
 				passwd[8] = '\0';
-			}
 			vncEncryptPasswd(m_encPasswd, passwd);
 		}
 		else
 		{
-			QuietException_helper(sz_L54);
+			AuthDialog ad;
+			ad.SetStatusWindow(m_hwndStatus, m_opts->m_ClassName);
+			if (ad.DoDialog(dtPass, m_host, m_port))
+			{
+				strcpy_s(passwd, 256, ad.m_passwd);
+				if (strlen(passwd) == 0)
+				{
+					vnclog.Print(0, _T("Password had zero length\n"));
+					throw WarningException(sz_L53);
+				}
+				if (strlen(passwd) > 8)
+				{
+					passwd[8] = '\0';
+				}
+				vncEncryptPasswd(m_encPasswd, passwd);
+
+				if (ad.m_savePassword)
+				{
+					CredentialManager::WriteVncPassword(m_host, m_port, passwd);
+					vnclog.Print(0, _T("Password saved to Credential Manager for %s:%d\n"), m_host, m_port);
+				}
+			}
+			else
+			{
+				QuietException_helper(sz_L54);
+			}
 		}
 	}
 	ReadExact((char *)challenge, CHALLENGESIZE);
@@ -4488,6 +4738,7 @@ void ClientConnection::SetFormatAndEncodings()
 	encs[se->nEncodings++] = Swap32IfLE(rfbEncodingpseudoSession);
 	encs[se->nEncodings++] = Swap32IfLE(rfbEncodingMonitorInfo);
 	encs[se->nEncodings++] = Swap32IfLE(rfbEncodingUnicodeTextChat);
+	encs[se->nEncodings++] = Swap32IfLE(rfbEncodingHighResolutionWheel);
 	encs[se->nEncodings++] = Swap32IfLE(rfbEncodingChatFileTransfer);
 
 	// adzm - 2010-07 - Extended clipboard
@@ -4514,6 +4765,8 @@ void ClientConnection::SetFormatAndEncodings()
 void ClientConnection::Createdib()
 {
 	omni_mutex_lock l(m_bitmapdcMutex);
+	if (!ViewerBounds::framebuffer(m_si.framebufferWidth, m_si.framebufferHeight, m_myFormat.bitsPerPixel / 8))
+		throw ErrorException(L"Invalid framebuffer dimensions.");
 	TempDC hdc(m_hwndcn);
 	BitmapInfo bi;
 	UINT iUsage;
@@ -4605,6 +4858,7 @@ void ClientConnection::Createdib()
 // Close the socket, kill the thread.
 void ClientConnection::KillThread()
 {
+	ResetWheelInput();
 	m_bKillThread = true;
 	m_running = false;
 
@@ -4625,6 +4879,7 @@ void ClientConnection::KillThread()
 // We also need to cleanup some parts, especially those dealing with data streams
 void ClientConnection::SuspendThread()
 {
+	ResetWheelInput();
 	m_bKillThread = true;
 	m_running = false;
 
@@ -5079,21 +5334,66 @@ inline void ClientConnection::SubProcessPointerEvent(int x, int y, DWORD keyflag
 	}
 }
 
-//
-// RealVNC 335 method
-//
-inline void ClientConnection::ProcessMouseWheel(int delta)
+// Wheel state changes and sends are serialized with reconnect/reset. A server
+// acknowledgment is posted to the UI thread, which also processes input.
+void ClientConnection::ResetWheelInput()
 {
-  int wheelMask = rfbWheelUpMask;
-  if (delta < 0) {
-    wheelMask = rfbWheelDownMask;
-    delta = -delta;
-  }
-  while (delta > 0) {
-    SendPointerEvent(oldPointerX, oldPointerY, oldButtonMask | wheelMask);
-    SendPointerEvent(oldPointerX, oldPointerY, oldButtonMask & ~wheelMask);
-    delta -= 120;
-  }
+	omni_mutex_lock lock(m_wheelMutex);
+	++m_wheelGeneration;
+	m_wheelConnectionActive = false;
+	m_wheelInput.Reset();
+}
+
+bool ClientConnection::WheelInputAllowed() const
+{
+	return m_wheelConnectionActive && m_running && !m_opts->m_ViewOnly && !m_remote_mouse_disable &&
+		!(m_pFileTransfer->m_fFileTransferRunning &&
+			(m_pFileTransfer->m_fVisible || m_pFileTransfer->UsingOldProtocol())) &&
+		!(m_pTextChat->m_fTextChatRunning && m_pTextChat->m_fVisible);
+}
+
+void ClientConnection::SetWheelSupport(WPARAM generation, bool enabled)
+{
+	omni_mutex_lock lock(m_wheelMutex);
+	if (!m_wheelConnectionActive || generation != m_wheelGeneration) return;
+	m_wheelInput.SetPrecise(enabled);
+	if (enabled && m_wheelInput.HasPending() && WheelInputAllowed()) {
+		FlushThrottledMouseMove();
+		m_wheelInput.FlushPending([this](bool precise, unsigned axis, int delta) {
+			SendWheelEvent(precise, axis, delta);
+		});
+		FlushWriteQueue(true, 5);
+	}
+}
+
+void ClientConnection::ProcessMouseWheel(unsigned axis, int delta)
+{
+	omni_mutex_lock lock(m_wheelMutex);
+	if (!delta || !WheelInputAllowed()) return;
+	// Put a previously throttled move before the wheel, using its scaled position.
+	FlushThrottledMouseMove();
+	m_wheelInput.Process(axis, delta, [this](bool precise, unsigned axis, int delta) {
+		SendWheelEvent(precise, axis, delta);
+	});
+}
+
+void ClientConnection::SendWheelEvent(bool precise, unsigned axis, int delta)
+{
+	if (m_keymap) m_keymap->FlushAltGrCtrl(this);
+	if (precise) {
+		// A cached position can lie beyond an edge after a framebuffer resize.
+		int x = maximum(0, minimum(oldPointerX, (int)m_si.framebufferWidth - 1));
+		int y = maximum(0, minimum(oldPointerY, (int)m_si.framebufferHeight - 1));
+		rfbHighResolutionWheelMsg msg = MakeHighResolutionWheel(axis, delta, x, y);
+		WriteExactQueue_timeout((char*)&msg, sz_rfbHighResolutionWheelMsg,
+			rfbHighResolutionWheel, 5);
+	} else {
+		int mask = axis == rfbWheelVertical ?
+			(delta > 0 ? rfbWheelUpMask : rfbWheelDownMask) :
+			(delta > 0 ? rfbWheelRightMask : rfbWheelLeftMask);
+		SendPointerEvent(oldPointerX, oldPointerY, oldButtonMask | mask);
+		SendPointerEvent(oldPointerX, oldPointerY, oldButtonMask & ~mask);
+	}
 }
 
 //
@@ -5103,6 +5403,7 @@ inline void ClientConnection::ProcessMouseWheel(int delta)
 inline void
 ClientConnection::SendPointerEvent(int x, int y, int buttonMask)
 {
+	if (m_keymap) m_keymap->FlushAltGrCtrl(this);
 	if (m_pFileTransfer->m_fFileTransferRunning && ( m_pFileTransfer->m_fVisible || m_pFileTransfer->UsingOldProtocol())) return;
 	if (m_pTextChat->m_fTextChatRunning && m_pTextChat->m_fVisible) return;
 
@@ -5254,6 +5555,104 @@ ClientConnection::SendKeyEvent(CARD32 key, bool down)
     ke.key = Swap32IfLE(key);
 	//adzm 2010-09
     WriteExactQueue_timeout((char *)&ke, sz_rfbKeyEventMsg, rfbKeyEvent,5);
+}
+
+//
+// TypeClipboardAsKeystrokes
+//
+// Pasting does not work everywhere: the Windows sign-in / lock screen runs on
+// its own desktop with no clipboard, so a long password cannot be pasted
+// there. This types the LOCAL clipboard instead, one key event per
+// character.
+//
+// Every character goes as a Unicode keysym (0x01000000 | code point) rather
+// than as a key: the server then injects the exact character
+// (SendInput/KEYEVENTF_UNICODE, needs EnableUnicodeInput=1) whatever keyboard
+// layouts the two machines use. Sending plain Latin-1 keysyms would make the
+// server re-map them through ITS layout, which is where "@", "{" or "€" go
+// wrong.
+//
+void
+ClientConnection::TypeClipboardAsKeystrokes()
+{
+	if (m_opts->m_ViewOnly)
+		return;
+
+	std::wstring text;
+	if (OpenClipboard(m_hwndcn)) {
+		HANDLE h = GetClipboardData(CF_UNICODETEXT);
+		if (h != NULL) {
+			const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h));
+			if (p != NULL) {
+				text = p;
+				GlobalUnlock(h);
+			}
+		}
+		CloseClipboard();
+	}
+	// A copied password often carries a line break: typing it would press
+	// Enter and submit before the user has checked anything.
+	while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n'))
+		text.pop_back();
+	if (text.empty()) {
+		MessageBeep(MB_ICONWARNING);
+		return;
+	}
+	const size_t kMaxChars = 4096;
+	if (text.size() > kMaxChars) {
+		MessageBox(m_hwndcn, _T("The clipboard holds more than 4096 characters - nothing was typed."),
+		           _T("Type Clipboard as Keystrokes"), MB_OK | MB_ICONWARNING);
+		return;
+	}
+
+	// The shortcut itself (Ctrl+Alt+Shift+V) may have sent these down to the
+	// server; typed characters would otherwise arrive as Ctrl+Alt+<char>.
+	const CARD32 modifiers[] = { XK_Shift_L, XK_Shift_R, XK_Control_L, XK_Control_R,
+	                             XK_Alt_L, XK_Alt_R, XK_Super_L, XK_Super_R };
+	for (CARD32 m : modifiers)
+		SendKeyEvent(m, false);
+	FlushWriteQueue(true, 5);
+
+	constexpr CARD32 kUnicodeKeysymBase = 0x01000000;
+
+	for (size_t i = 0; i < text.size(); ++i) {
+		const wchar_t c = text[i];
+		CARD32 keysym;
+		if (c == L'\r') {
+			if (i + 1 < text.size() && text[i + 1] == L'\n')
+				++i;
+			keysym = XK_Return;
+		} else if (c == L'\n') {
+			keysym = XK_Return;
+		} else if (c == L'\t') {
+			keysym = XK_Tab;
+		} else if (c < 0x20 || c == 0x7F) {
+			continue;  // other control characters have no key to press
+		} else {
+			CARD32 codePoint = static_cast<CARD32>(c);
+			if (c >= 0xD800 && c <= 0xDBFF) {
+				// High surrogate: decode the UTF-16 pair into the real code point.
+				if (i + 1 >= text.size())
+					continue;
+				const wchar_t low = text[i + 1];
+				if (low < 0xDC00 || low > 0xDFFF)
+					continue;
+				codePoint = 0x10000 +
+				            ((static_cast<CARD32>(c) - 0xD800) << 10) +
+				            (static_cast<CARD32>(low) - 0xDC00);
+				++i;
+			} else if (c >= 0xDC00 && c <= 0xDFFF) {
+				// Lone low surrogate: nothing to press.
+				continue;
+			}
+			keysym = kUnicodeKeysymBase | codePoint;
+		}
+		SendKeyEvent(keysym, true);
+		SendKeyEvent(keysym, false);
+		FlushWriteQueue(true, 5);
+		// Paced, so a slow target (the sign-in screen) never drops one.
+		Sleep(8);
+	}
 }
 
 //
@@ -5509,6 +5908,13 @@ void* ClientConnection::run_undetached(void* arg) {
 		{
 			while (!m_bKillThread)
 			{
+				// Snapshot before reading: a disconnect during ReadExact must not
+				// relabel an old acknowledgment with the next connection's generation.
+				ULONG_PTR wheelGeneration = 0;
+				{
+					omni_mutex_lock lock(m_wheelMutex);
+					if (m_wheelConnectionActive) wheelGeneration = m_wheelGeneration;
+				}
 				// sf@2002 - DSM Plugin
 				if (!m_fUsePlugin)
 				{
@@ -5624,7 +6030,7 @@ void* ClientConnection::run_undetached(void* arg) {
 
                 case rfbServerState:
                 {
-                    ReadServerState();
+                    ReadServerState(wheelGeneration);
                     ::PostMessage(m_hwndMain, RebuildToolbarMessage, 0, 0);
                 }
                     break;
@@ -5686,7 +6092,12 @@ void* ClientConnection::run_undetached(void* arg) {
 		}
 		catch (rdr::Exception& e)
 		{
-			vnclog.Print(0,_T("rdr::Exception (1): %hs\n"),(const char*)e.str());
+			// EndOfStream is a normal disconnect (e.g. user closed the window or
+			// the server closed the connection), not an error.
+			if (strcmp(e.str(), "rdr::EndOfStream: read") == 0)
+				vnclog.Print(3, _T("rdr::Exception (1): %hs\n"), (const char*)e.str());
+			else
+				vnclog.Print(0, _T("rdr::Exception (1): %hs\n"), (const char*)e.str());
 			// m_pFileTransfer->m_fFileTransferRunning = false;
 			// m_pTextChat->m_fTextChatRunning = false;
 			// throw QuietException(e.str());
@@ -6085,6 +6496,26 @@ inline void ClientConnection::ReadScreenUpdate()
 			continue;
 		}
 
+		// Hardening: reject malformed real update rectangles before any
+		// encoding-specific code uses them.  Pseudo-encodings (negative
+		// or > LASTENCODING) use the rectangle header for metadata and
+		// are handled separately above.
+		// XZ and XZYW also use the rectangle header for metadata (compressed size
+		// and rectangle count), not coordinates, so exclude them from validation.
+		if (surh.encoding >= rfbEncodingRaw && surh.encoding <= LASTENCODING
+#ifdef _XZ
+			&& surh.encoding != rfbEncodingXZ && surh.encoding != rfbEncodingXZYW
+#endif
+			) {
+			if ((int)surh.r.x + (int)surh.r.w > (int)m_si.framebufferWidth ||
+				(int)surh.r.y + (int)surh.r.h > (int)m_si.framebufferHeight) {
+				vnclog.Print(0, _T("Invalid update rectangle %dx%d at (%d,%d), encoding %d, framebuffer %dx%d\n"),
+					surh.r.w, surh.r.h, surh.r.x, surh.r.y, surh.encoding,
+					m_si.framebufferWidth, m_si.framebufferHeight);
+				throw WarningException(L"Invalid framebuffer update rectangle received from server.");
+			}
+		}
+
 		// Tight cursor handling
 		if ( surh.encoding == rfbEncodingXCursor ||
 			surh.encoding == rfbEncodingRichCursor )
@@ -6151,6 +6582,8 @@ inline void ClientConnection::ReadScreenUpdate()
 					{
 						ReadExact((char*)&(m_nZRLEReadSize), sizeof(CARD32));
 						m_nZRLEReadSize = Swap32IfLE(m_nZRLEReadSize);
+						if (m_nZRLEReadSize < 0 || m_nZRLEReadSize > 104857596)
+							throw ErrorException(L"Invalid compressed rectangle size.");
 
 						CheckZRLENetRectBufferSize((int)(m_nZRLEReadSize));
 						CheckBufferSize((int)(m_nZRLEReadSize)); // sf@2003
@@ -6162,6 +6595,8 @@ inline void ClientConnection::ReadScreenUpdate()
 					// Get the size of the rectangle data buffer
 					ReadExact((char*)&(m_nZRLEReadSize), sizeof(CARD32));
 					m_nZRLEReadSize = Swap32IfLE(m_nZRLEReadSize);
+					if (m_nZRLEReadSize < 0 || m_nZRLEReadSize > 104857596)
+						throw ErrorException(L"Invalid compressed rectangle size.");
 					int tempsize=m_nZRLEReadSize;
 					// Read the whole  rect buffer and put the result in m_netbuf
 					CheckZRLENetRectBufferSize((int)(m_nZRLEReadSize)+4);
@@ -6326,6 +6761,8 @@ inline void ClientConnection::ReadScreenUpdate()
 
 				if (!fis->GetReadFromMemoryBuffer())
 				{
+					if (nDataLength <= 0 || nDataLength > 104857596)
+						throw ErrorException(L"Invalid XZ rectangle size.");
 					m_nXZReadSize = nDataLength;
 					assert(m_nXZReadSize > 0);
 					CheckXZNetRectBufferSize((int)m_nXZReadSize);
@@ -6571,10 +7008,17 @@ inline void ClientConnection::ReadScreenUpdate()
 void ClientConnection::SetDormant(int newstate)
 {
 	vnclog.Print(5, _T("%s dormant mode\n"), newstate ? _T("Entering") : _T("Leaving"));
+	bool leavingDormant = (newstate == 0 && IsDormant());
 	m_dormant = newstate;
 	if (m_dormant!=1 && m_running) {
 		//adzm 2010-09
-		SendIncrementalFramebufferUpdateRequest(false);
+		// After leaving dormant (minimize/idle), request a full refresh so
+		// the screen recovers from any stale state instead of relying on a
+		// possibly stale incremental update.
+		if (leavingDormant)
+			SendFullFramebufferUpdateRequest(false);
+		else
+			SendIncrementalFramebufferUpdateRequest(false);
 	}
 }
 
@@ -6610,7 +7054,9 @@ void ClientConnection::ReadServerCutText()
 
 	if (len < 0 && m_clipboard.settings.m_bSupportsEx) {
 		vnclog.Print(6, _T("Read remote extended clipboard change\n"));
-		len = abs(len);
+		if (len < -ExtendedClipboardDataMessage::maxPayload || len > -sz_rfbExtendedClipboardData)
+			throw WarningException(L"Invalid Extended Clipboard length");
+		len = -len;
 		if (len > 104857600 || len < 0) {
 			// Restore encoder buffer state before early return
 			m_fReadFromNetRectBuf = saved_fReadFromNetRectBuf;
@@ -6623,6 +7069,8 @@ void ClientConnection::ReadServerCutText()
 		extendedClipboardDataMessage.EnsureBufferLength(len, false);
 
 		ReadExact((char*)extendedClipboardDataMessage.GetBuffer(), len);
+		if (!extendedClipboardDataMessage.SetReceivedLength(len))
+			throw WarningException(L"Invalid Extended Clipboard message");
 
 		DWORD action = extendedClipboardDataMessage.GetFlags() & clipActionMask;
 
@@ -6635,7 +7083,9 @@ void ClientConnection::ReadServerCutText()
 			case clipCaps:
 				{
 					omni_mutex_lock l(m_clipMutex);
-					m_clipboard.settings.HandleCapsPacket(extendedClipboardDataMessage, true);
+					m_clipboard.settings.HandleCapsPacket(extendedClipboardDataMessage);
+					m_clipboard.m_hasExtendedCRC = false;
+					m_clipboard.ResetTransferState();
 
 					//adzm 2010-09
 					//UpdateRemoteClipboardCaps();
@@ -6652,8 +7102,7 @@ void ClientConnection::ReadServerCutText()
 
 							if (newClipboard.Restore(m_hwndcn, extendedClipboardDataMessage)) {
 								vnclog.Print(6, _T("Successfuly restored new clipboard data\n"));
-								m_clipboard.m_crc = newClipboard.m_crc;
-								m_clipboard.m_notifiedRemoteFormats = 0;
+								m_clipboard.AcceptRemoteData(newClipboard);
 							} else {
 								vnclog.Print(6, _T("Failed to set new clipboard data\n"));
 							}
@@ -6663,8 +7112,13 @@ void ClientConnection::ReadServerCutText()
 				break;
 			case clipNotify:
 				{
-					omni_mutex_lock l(m_clipMutex);
-					m_clipboard.m_notifiedRemoteFormats = (extendedClipboardDataMessage.GetFlags() & clipFormatMask);
+					CARD32 formats = extendedClipboardDataMessage.GetFlags() & clipFormatMask;
+					{
+						omni_mutex_lock l(m_clipMutex);
+						m_clipboard.m_notifiedRemoteFormats = formats;
+						m_clipboard.m_requestedRemoteFormats = 0;
+					}
+					PostMessage(m_hwndcn, WM_REQUESTREMOTECLIPBOARD, formats, NULL);
 				}
 				break;
 			case clipRequest:
@@ -6672,14 +7126,14 @@ void ClientConnection::ReadServerCutText()
 					ClipboardData clipboardData;
 
 					// only need an owner window when setting clipboard data -- by using NULL we can rely on fewer locks
-					if (clipboardData.Load(NULL)) {
-						omni_mutex_lock l(m_clipMutex);
-						m_clipboard.UpdateClipTextEx(clipboardData, extendedClipboardDataMessage.GetFlags());
+					if (clipboardData.Load(NULL, true)) {
 						PostMessage(m_hwndcn, WM_UPDATEREMOTECLIPBOARD, extendedClipboardDataMessage.GetFlags(), NULL);						
 					}
 				}
 				break;
-			case clipPeek:		// irrelevant coming from server
+			case clipPeek:		// respond with the currently available formats
+				PostMessage(m_hwndcn, WM_UPDATEREMOTECLIPBOARD, clipPeek, NULL);
+				break;
 			default:
 				// unsupported or not implemented
 				break;
@@ -6733,7 +7187,7 @@ void ClientConnection::ReadMonitorInfo()
 	nbrMonitors = mi.nbr;
 }
 
-void ClientConnection::ReadServerState()
+void ClientConnection::ReadServerState(ULONG_PTR wheelGeneration)
 {
     rfbServerStateMsg ss;
     memset(&ss, 0, sizeof ss);
@@ -6781,6 +7235,14 @@ void ClientConnection::ReadServerState()
 		}
 		break;
 
+	case rfbHighResolutionWheelState:
+	{
+		omni_mutex_lock lock(m_wheelMutex);
+		PostMessage(m_hwndcn, WM_HIGHRESOLUTIONWHEEL, wheelGeneration,
+			value == rfbServerState_Enabled);
+		break;
+	}
+
 	case rfbUnicodeTextChatState:
 		m_supportsUnicodeTextChat = (value == rfbServerState_Enabled);
 		vnclog.Print(1, _T("Server Unicode text chat support: %u"), m_supportsUnicodeTextChat);
@@ -6797,10 +7259,8 @@ void ClientConnection::ReadServerState()
 // Reads the number of bytes specified into the buffer given
 void ClientConnection::ReadExact(char *inbuf, int wanted)
 {
-	if (wanted < 0) {
-		assert(true);
-		return;
-	}
+	if (wanted < 0)
+		throw ErrorException(L"Invalid network read length.");
 
 	if (wanted == 0) {
 		return;
@@ -6819,6 +7279,9 @@ void ClientConnection::ReadExact(char *inbuf, int wanted)
 				// If we must read already restored data from memory
 				if (m_fReadFromNetRectBuf)
 				{
+					if (m_nReadSize < 0 || m_nNetRectBufOffset < 0 || wanted < 0 ||
+						!ViewerBounds::range(m_nNetRectBufOffset, wanted, m_nReadSize))
+						throw ErrorException(L"Buffered rectangle read exceeds payload.");
 					memcpy(inbuf, m_pNetRectBuf + m_nNetRectBufOffset, wanted);
 					m_nNetRectBufOffset += wanted;
 					if (m_nNetRectBufOffset == m_nReadSize)
@@ -6924,6 +7387,9 @@ void ClientConnection::ReadExactProtocolVersion(char *inbuf, int wanted, bool& f
 				// If we must read already restored data from memory
 				if (m_fReadFromNetRectBuf)
 				{
+					if (m_nReadSize < 0 || m_nNetRectBufOffset < 0 || wanted < 0 ||
+						!ViewerBounds::range(m_nNetRectBufOffset, wanted, m_nReadSize))
+						throw ErrorException(L"Buffered rectangle read exceeds payload.");
 					memcpy(inbuf, m_pNetRectBuf + m_nNetRectBufOffset, wanted);
 					m_nNetRectBufOffset += wanted;
 					if (m_nNetRectBufOffset == m_nReadSize)
@@ -7514,13 +7980,9 @@ void ClientConnection::ReadNewFBSize(rfbFramebufferUpdateRectHeader *pfburh)
 	ClearCache();
 	m_fScalingDone = false;
 
-	if (m_si.framebufferWidth > 20000 || m_si.framebufferHeight > 20000) { // a screensize > 20 000 is not possible with current OS
-		BOOL somebool;
-		bool yes = yesnoUVNCMessageBox(m_hInstResDLL, NULL, str50297, str50290, str50293, str50294, L"",somebool);
-		if (!yes)
-			exit(0);
-		m_si.framebufferWidth = 1024;
-		m_si.framebufferHeight = 800;
+	if (m_nServerScale <= 0 || !ViewerBounds::framebuffer(pfburh->r.w / m_nServerScale,
+		pfburh->r.h / m_nServerScale, m_myFormat.bitsPerPixel / 8)) { // a screensize > 20 000 is not possible with current OS
+		throw ErrorException(L"Invalid framebuffer resize dimensions.");
 	}
 
 	m_si.framebufferWidth = pfburh->r.w / m_nServerScale;
@@ -7641,6 +8103,8 @@ BYTE* ClientConnection::RestoreBufferStep2(BYTE* pRestoredDataBuffer, int nDataL
 //
 inline void ClientConnection::CheckNetRectBufferSize(int nBufSize)
 {
+	if (nBufSize < 0 || !ViewerBounds::payload(nBufSize))
+		throw ErrorException(L"Invalid rectangle buffer size.");
 	if (m_nNetRectBufSize > nBufSize) return;
 
 	omni_mutex_lock l(m_NetRectBufferMutex);
@@ -7662,6 +8126,8 @@ inline void ClientConnection::CheckNetRectBufferSize(int nBufSize)
 //
 inline void ClientConnection::CheckZRLENetRectBufferSize(int nBufSize)
 {
+	if (nBufSize < 0 || !ViewerBounds::payload(nBufSize))
+		throw ErrorException(L"Invalid rectangle buffer size.");
 	if (m_nZRLENetRectBufSize > nBufSize) return;
 
 	omni_mutex_lock l(m_ZRLENetRectBufferMutex);
@@ -7681,6 +8147,8 @@ inline void ClientConnection::CheckZRLENetRectBufferSize(int nBufSize)
 #ifdef _XZ
 inline void ClientConnection::CheckXZNetRectBufferSize(int nBufSize)
 {
+	if (nBufSize < 0 || !ViewerBounds::payload(nBufSize))
+		throw ErrorException(L"Invalid rectangle buffer size.");
 	if (m_nXZNetRectBufSize > nBufSize) return;
 
 	omni_mutex_lock l(m_XZNetRectBufferMutex);
@@ -8272,6 +8740,22 @@ LRESULT CALLBACK ClientConnection::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, 
 						_this->SaveConnection();
 						return 0;
 
+					case ID_CLEAR_SAVED_PASSWORD:
+					{
+						bool removedVnc = CredentialManager::DeleteVncPassword(_this->m_host, _this->m_port);
+						bool removedMs = CredentialManager::DeleteMsLogonPassword(_this->m_host, _this->m_port);
+						if (removedVnc || removedMs)
+						{
+							vnclog.Print(0, _T("Cleared saved password(s) from Credential Manager for %s:%d\n"), _this->m_host, _this->m_port);
+							MessageBoxW(hwnd, L"Saved password(s) removed from Credential Manager.", L"UltraVNC Viewer", MB_OK | MB_ICONINFORMATION);
+						}
+						else
+						{
+							MessageBoxW(hwnd, L"No saved password was found for this connection.", L"UltraVNC Viewer", MB_OK | MB_ICONINFORMATION);
+						}
+						return 0;
+					}
+
 					case IDC_OPTIONBUTTON:
 						{
 							if (_this->m_fOptionsOpen) return 0;
@@ -8429,6 +8913,12 @@ LRESULT CALLBACK ClientConnection::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, 
 						_this->SendKeyEvent(XK_Escape,false);
 						//adzm 2010-09
 						_this->FlushWriteQueue(true, 5);
+						return 0;
+
+					// Type the local clipboard as keystrokes (sign-in screen etc.)
+					case ID_CONN_TYPECLIPBOARD:
+						if (_this->m_opts->m_ViewOnly) return 0;
+						_this->TypeClipboardAsKeystrokes();
 						return 0;
 
 					// Send Ctrl-Alt-Del
@@ -8667,9 +9157,7 @@ LRESULT CALLBACK ClientConnection::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, 
 						// implemented.
 						_this->m_clipboard.settings.m_nLimitText =
 							_this->m_clipboard.settings.m_nLimitText == 0 ?
-								(_this->m_clipboard.settings.m_nRequestedLimitText == 0 ?
-									ClipboardSettings::defaultLimit
-								: _this->m_clipboard.settings.m_nRequestedLimitText)
+								ClipboardSettings::defaultLimitText
 							: 0;
 						_this->UpdateRemoteClipboardCaps(true);
 						//_this->UpdateMenuItems(); // Handled in WM_INITMENUPOPUP
@@ -8677,9 +9165,7 @@ LRESULT CALLBACK ClientConnection::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, 
 					case ID_CLIPBOARD_RTF:
 						_this->m_clipboard.settings.m_nLimitRTF =
 							_this->m_clipboard.settings.m_nLimitRTF == 0 ?
-								(_this->m_clipboard.settings.m_nRequestedLimitRTF == 0 ?
-									ClipboardSettings::defaultLimit
-								: _this->m_clipboard.settings.m_nRequestedLimitRTF)
+								ClipboardSettings::defaultLimitRTF
 							: 0;
 						_this->UpdateRemoteClipboardCaps(true);
 						//_this->UpdateMenuItems(); // Handled in WM_INITMENUPOPUP
@@ -8687,9 +9173,7 @@ LRESULT CALLBACK ClientConnection::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, 
 					case ID_CLIPBOARD_HTML:
 						_this->m_clipboard.settings.m_nLimitHTML =
 							_this->m_clipboard.settings.m_nLimitHTML == 0 ?
-								(_this->m_clipboard.settings.m_nRequestedLimitHTML == 0 ?
-									ClipboardSettings::defaultLimit
-								: _this->m_clipboard.settings.m_nRequestedLimitHTML)
+								ClipboardSettings::defaultLimitHTML
 							: 0;
 						_this->UpdateRemoteClipboardCaps(true);
 						//_this->UpdateMenuItems(); // Handled in WM_INITMENUPOPUP
@@ -9097,11 +9581,20 @@ LRESULT CALLBACK ClientConnection::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, 
 					// RealVNC 335 method
 				case WM_MOUSEWHEEL:
 					if (!_this->m_opts->m_ViewOnly) {
-						_this->ProcessMouseWheel((SHORT)HIWORD(wParam));
+						_this->ProcessMouseWheel(rfbWheelVertical, GET_WHEEL_DELTA_WPARAM(wParam));
 						//adzm 2010-09
 						_this->FlushWriteQueue(true, 5);
 					}
 					return 0;
+
+				// UltraVNC horizontal wheel
+			case WM_MOUSEHWHEEL:
+				if (!_this->m_opts->m_ViewOnly) {
+					_this->ProcessMouseWheel(rfbWheelHorizontal, GET_WHEEL_DELTA_WPARAM(wParam));
+					//adzm 2010-09
+					_this->FlushWriteQueue(true, 5);
+				}
+				return 0;
 
 				//Added by: Lars Werner (http://lars.werner.no) - These is the custom messages from the TitleBar
 				case tbWM_CLOSE:
@@ -9309,6 +9802,12 @@ LRESULT CALLBACK ClientConnection::WndProcTBwin(HWND hwnd, UINT iMsg, WPARAM wPa
 					return 0;
 				}
 
+				if (LOWORD(wParam) == ID_BUTTON_TYPECLIP )
+				{
+					SendMessage(parent,WM_SYSCOMMAND,(WPARAM)ID_CONN_TYPECLIPBOARD,(LPARAM)0);
+					return 0;
+				}
+
 				if (LOWORD(wParam) == ID_BUTTON_CAD )
 				{
 					SendMessage(parent,WM_SYSCOMMAND,(WPARAM)ID_CONN_CTLALTDEL,(LPARAM)0);
@@ -9432,6 +9931,13 @@ LRESULT CALLBACK ClientConnection::WndProchwnd(HWND hwnd, UINT iMsg, WPARAM wPar
 				return 0;
 			case WM_UPDATEREMOTECLIPBOARD:
 				_this->UpdateRemoteClipboard(wParam);
+				return 0;
+			case WM_REQUESTREMOTECLIPBOARD:
+				_this->RequestRemoteClipboard((CARD32)wParam, true);
+				return 0;
+
+			case WM_HIGHRESOLUTIONWHEEL:
+				_this->SetWheelSupport(wParam, lParam != 0);
 				return 0;
 
 			case WM_NOTIFYPLUGINSTREAMING:
@@ -9853,9 +10359,8 @@ void ClientConnection::ConvertAll(CARD16 width, CARD16 height, CARD16 xx, CARD16
 	sourcepos=(BYTE*)source;
 
     int y;
-    width*=bytes_per_pixel;
     for (y=0; y<height; y++) {
-        memcpy(destpos, sourcepos, width);
+        memcpy(destpos, sourcepos, bytesPerInputRow);
         sourcepos = (BYTE*)sourcepos + bytesPerInputRow;
         destpos = (BYTE*)destpos + bytesPerOutputRow;
     }
@@ -9869,8 +10374,8 @@ void ClientConnection:: ConvertAll_secure(CARD16 width, CARD16 height, CARD16 xx
 	int bytesPerInputRow = width * bytes_per_pixel;
 	int bytesPerOutputRow = framebufferWidth * bytes_per_pixel;
 	//security check input buffer
-	if ((bytes_per_pixel * height) > sourceSize)
-			goto error;
+	if (sourceSize < 0 || !ViewerBounds::pixels(width, height, bytes_per_pixel, sourceSize))
+		throw ErrorException(L"Rectangle pixel data is truncated.");
 	//8-bit pitch need to be taken in account
 	if (bytesPerOutputRow % 4)
 		bytesPerOutputRow += 4 - bytesPerOutputRow % 4;
@@ -9884,9 +10389,8 @@ void ClientConnection:: ConvertAll_secure(CARD16 width, CARD16 height, CARD16 xx
 	sourcepos=(BYTE*)source;
 
     int y;
-    width*=bytes_per_pixel;
     for (y=0; y<height; y++) {
-        memcpy(destpos, sourcepos, width);
+        memcpy(destpos, sourcepos, bytesPerInputRow);
         sourcepos = (BYTE*)sourcepos + bytesPerInputRow;
         destpos = (BYTE*)destpos + bytesPerOutputRow;
     }
@@ -9927,7 +10431,7 @@ ClientConnection:: Copyto0buffer(int width, int height, int xx, int yy,int bytes
 {
 	int bytesPerOutputRow = framebufferWidth * bytes_per_pixel;
 
-	if ( ((width + xx) * (height + yy)) > (framebufferWidth * framebufferHeight))
+	if (!ViewerBounds::rectangle(xx, yy, width, height, framebufferWidth, framebufferHeight))
 			goto error;
 
 	//8-bit pitch need to be taken in account
@@ -10157,13 +10661,7 @@ ClientConnection::SolidColor(int width, int height, int xx, int yy,int bytes_per
 bool
 ClientConnection:: Check_Rectangle_borders(int x,int y,int w,int h)
 {
-	if (x<0) return false;
-	if (y<0) return false;
-	if (x+w>m_si.framebufferWidth) return false;
-	if (y+h>m_si.framebufferHeight) return false;
-	if (x+w<x) return false;
-	if (y+h<y) return false;
-	return true;
+	return ViewerBounds::rectangle(x, y, w, h, m_si.framebufferWidth, m_si.framebufferHeight);
 }
 
 // adzm 2010-09
@@ -10590,11 +11088,8 @@ void ClientConnection::Scrollbar_RecalculateSize(HWND hwnd)
 
 bool ClientConnection::incorrectParameters(CARD16 width, CARD16 height, CARD16 xx, CARD16 yy, int framebufferWidth, int framebufferHeight)
 {
-	return (width > framebufferWidth ||
-		xx > framebufferWidth ||
-		height > framebufferHeight ||
-		yy > framebufferHeight ||
-		((width + xx) * (height + yy)) > (framebufferWidth * framebufferHeight));
+	return ((int)xx + (int)width > framebufferWidth ||
+		(int)yy + (int)height > framebufferHeight);
 }
 
 void ClientConnection::checkParemeters()

@@ -25,6 +25,7 @@ extern BOOL G_ipv6_allowed;
 #if (!defined(_ATT_VSOCKET_DEFINED))
 #define _ATT_VSOCKET_DEFINED
 
+#include <functional>
 #include "vtypes.h"
 #ifdef DSM_SUPPORT
 #include <DSMPlugin/DSMPlugin.h>
@@ -194,6 +195,18 @@ public:
   bool GetPeerAddress6(char *address, int size);// IPv6
   bool GetPeerAddress(char *address, int size);// IPv64
 
+  // WebSocket bridge: bind to 127.0.0.1 on an ephemeral port before connecting,
+  // so the local port is known before the RFB listener can accept it.
+  VBool CreateBindLoopback4();
+  VBool ConnectLoopback4(const VCard port);
+  VCard GetSockPort();
+  VCard GetPeerPort();
+
+  // Real client address of a bridged (WebSocket) connection. When set,
+  // GetPeerName() reports it instead of the loopback peer of the bridge.
+  void SetForwardedPeerName(const char *name);
+  bool IsForwarded() const { return m_forwardedPeer[0] != 0; }
+
 
 
  
@@ -263,6 +276,16 @@ public:
   VBool SendExactHTTP(const char *buff, const VCard bufflen);
   VBool ReadExactHTTP(char *buff, const VCard bufflen);
 
+#ifdef HTTP_SUPPORT
+  // TLS callback hooks — set by SchannelTLS layer, nullptr = plain TCP
+  struct TLSCallbacks {
+    std::function<bool(const char*, int)>        send; // encrypted send
+    std::function<bool(char*, int, int*)>        recv; // decrypted recv
+  };
+  void SetTLSCallbacks(TLSCallbacks* cb) { m_tlsCallbacks = cb; }
+  TLSCallbacks* GetTLSCallbacks() const  { return m_tlsCallbacks; }
+#endif
+
 #ifdef DSM_SUPPORT
   //adzm 2010-05-10
   IIntegratedPlugin* GetIntegratedPlugin() { return m_pIntegratedPluginInterface; };
@@ -319,6 +342,12 @@ protected:
 
   bool							GetOptimalSndBuf();
   unsigned int							G_SENDBUFFER;
+
+#ifdef HTTP_SUPPORT
+  TLSCallbacks* m_tlsCallbacks = nullptr;
+#endif
+
+  char m_forwardedPeer[64];
 };
 
 #endif // _ATT_VSOCKET_DEFINED

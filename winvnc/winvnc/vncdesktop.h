@@ -196,7 +196,7 @@ public:
 	void SetClipText(LPSTR text);
 #ifdef EXTENDED_CLIPBOARD_SUPPORT
 	// adzm - 2010-07 - Extended clipboard
-	void SetClipTextEx(ExtendedClipboardDataMessage& extendedClipboardDataMessage);
+	bool SetClipTextEx(ExtendedClipboardDataMessage& extendedClipboardDataMessage, ClipboardData& data);
 #endif
 
 	// Method to obtain the DIBsection buffer if fast blits are enabled

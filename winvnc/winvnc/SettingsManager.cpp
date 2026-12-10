@@ -40,6 +40,16 @@ void initUltraVncSettingsManager()
 #endif
 SettingsManager* settings = nullptr;
 
+bool SettingsManager::isPasswdSet() const
+{
+    return !vncPasswdIsEmpty(m_pref_passwd);
+}
+
+bool SettingsManager::isPasswdViewOnlySet() const
+{
+    return !vncPasswdIsEmpty(m_pref_passwdViewOnly);
+}
+
 SettingsManager* SettingsManager::getInstance()
 {
 	if (!s_instance) {
@@ -169,6 +179,9 @@ void SettingsManager::setDefaults()
 	m_pref_PortNumber = RFB_PORT_OFFSET;
 	m_pref_EnableConnection = TRUE;
 	m_pref_HttpPortNumber = DISPLAY_TO_HPORT(PORT_TO_DISPLAY(m_pref_PortNumber));
+	m_pref_EnableTLS = FALSE;
+	m_pref_TLSPort = 6080;
+	memset(m_pref_TLSCertThumbprint, 0, sizeof(m_pref_TLSCertThumbprint));
 #else
 	m_pref_AutoPortSelect = false;
 	m_pref_EnableHTTPConnect = false;
@@ -216,12 +229,14 @@ void SettingsManager::setDefaults()
 #ifdef FILETRANSFER_SUPPORT
 	m_pref_EnableFileTransfer = TRUE;
 	m_pref_FTUserImpersonation = TRUE;
+	memset(reinterpret_cast<void*>(m_pref_FileTransferRoot), 0, sizeof(m_pref_FileTransferRoot));
 #endif
 	m_pref_EnableBlankMonitor = TRUE;
 	m_pref_BlankInputsOnly = FALSE;
 	m_pref_QueryIfNoLogon = 1;
 	m_pref_DefaultScale = 1;
 	m_pref_RequireMSLogon = false;
+	m_pref_RequireMSLogonIII = false;
 	m_pref_Secure = false;
 	m_pref_NewMSLogon = false;
 #ifdef SC_20
@@ -321,6 +336,7 @@ void SettingsManager::load()
 	m_pref_LoopbackOnly = iniFile.ReadInt("admin", "LoopbackOnly", m_pref_LoopbackOnly);
 	m_pref_Secure = iniFile.ReadInt("admin", "Secure", m_pref_Secure);
 	m_pref_RequireMSLogon = iniFile.ReadInt("admin", "MSLogonRequired", m_pref_RequireMSLogon);
+	m_pref_RequireMSLogonIII = iniFile.ReadInt("admin", "RequireMSLogonIII", m_pref_RequireMSLogonIII);
 	m_pref_NewMSLogon = iniFile.ReadInt("admin", "NewMSLogon", m_pref_NewMSLogon);
 #ifdef DSM_SUPPORT
 	m_pref_UseDSMPlugin = iniFile.ReadInt("admin", "UseDSMPlugin", m_pref_UseDSMPlugin);
@@ -364,6 +380,7 @@ void SettingsManager::load()
 #ifdef FILETRANSFER_SUPPORT
 	m_pref_EnableFileTransfer = iniFile.ReadInt("admin", "FileTransferEnabled", m_pref_EnableFileTransfer);
 	m_pref_FTUserImpersonation = iniFile.ReadInt("admin", "FTUserImpersonation", m_pref_FTUserImpersonation); // sf@2005
+	iniFile.ReadString("admin", "FileTransferRoot", m_pref_FileTransferRoot, sizeof(m_pref_FileTransferRoot));
 #endif
 	m_pref_EnableBlankMonitor = iniFile.ReadInt("admin", "BlankMonitorEnabled", m_pref_EnableBlankMonitor);
 	m_pref_BlankInputsOnly = iniFile.ReadInt("admin", "BlankInputsOnly", m_pref_BlankInputsOnly); //PGM
@@ -377,6 +394,9 @@ void SettingsManager::load()
 	m_pref_Secondary = iniFile.ReadInt("admin", "secondary", m_pref_Secondary);
 	m_pref_EnableConnection = iniFile.ReadInt("admin", "SocketConnect", m_pref_EnableConnection);
 	m_pref_EnableHTTPConnect = iniFile.ReadInt("admin", "HTTPConnect", m_pref_EnableHTTPConnect);
+	m_pref_EnableTLS = iniFile.ReadInt("admin", "EnableTLS", m_pref_EnableTLS);
+	m_pref_TLSPort   = iniFile.ReadInt("admin", "TLSPort",   m_pref_TLSPort);
+	iniFile.ReadString("admin", "TLSCertThumbprint", m_pref_TLSCertThumbprint, sizeof(m_pref_TLSCertThumbprint));
 	m_pref_AutoPortSelect = iniFile.ReadInt("admin", "AutoPortSelect", m_pref_AutoPortSelect);
 	m_pref_PortNumber = iniFile.ReadInt("admin", "PortNumber", m_pref_PortNumber);
 	m_pref_HttpPortNumber = iniFile.ReadInt("admin", "HTTPPortNumber", DISPLAY_TO_HPORT(PORT_TO_DISPLAY(m_pref_PortNumber)));
@@ -393,8 +413,8 @@ void SettingsManager::load()
 	m_pref_OSD = iniFile.ReadInt("admin", "OSD", m_pref_OSD);
 	m_pref_NotificationSelection = iniFile.ReadInt("admin", "NotificationSelection", m_pref_NotificationSelection);
 	m_pref_QueryIfNoLogon = iniFile.ReadInt("admin", "QueryIfNoLogon", m_pref_QueryIfNoLogon);
-	strcpy_s(m_pref_passwd, "");
-	strcpy_s(m_pref_passwdViewOnly, "");
+	memset(m_pref_passwd, 0, sizeof(m_pref_passwd));
+	memset(m_pref_passwdViewOnly, 0, sizeof(m_pref_passwdViewOnly));
 	iniFile.ReadPassword(m_pref_passwd, MAXPWLEN);
 	iniFile.ReadPasswordViewOnly(m_pref_passwdViewOnly, MAXPWLEN); //PGM
 	m_pref_EnableRemoteInputs = iniFile.ReadInt("admin", "InputsEnabled", m_pref_EnableRemoteInputs);
@@ -452,7 +472,7 @@ void SettingsManager::load()
 }
 
 void SettingsManager::savePassword() {
-	if (strlen(m_pref_passwd) == 0) {
+	if (vncPasswdIsEmpty(m_pref_passwd)) {
 		iniFile.WriteString("UltraVNC", "passwd", m_pref_passwd);
 		return;
 	}
@@ -460,10 +480,10 @@ void SettingsManager::savePassword() {
 }
 
 void SettingsManager::saveViewOnlyPassword() {
-	if (strlen(m_pref_passwdViewOnly) == 0) {
+	if (vncPasswdIsEmpty(m_pref_passwdViewOnly)) {
 		iniFile.WriteString("UltraVNC", "passwd2", m_pref_passwdViewOnly);
 		return;
-	}	
+	}
 	iniFile.WritePasswordViewOnly(m_pref_passwdViewOnly);
 }
 
@@ -478,6 +498,7 @@ void SettingsManager::save()
 	iniFile.WriteInt("admin", "AllowUserSettingsWithPassword", m_pref_AllowUserSettingsWithPassword);
 	iniFile.WriteInt("admin", "FileTransferEnabled", m_pref_EnableFileTransfer);
 	iniFile.WriteInt("admin", "FTUserImpersonation", m_pref_FTUserImpersonation); // sf@2005
+	iniFile.WriteString("admin", "FileTransferRoot", m_pref_FileTransferRoot);
 	iniFile.WriteInt("admin", "BlankMonitorEnabled", m_pref_EnableBlankMonitor);
 	iniFile.WriteInt("admin", "BlankInputsOnly", m_pref_BlankInputsOnly); //PGM
 	iniFile.WriteInt("admin", "DefaultScale", m_pref_DefaultScale);
@@ -491,6 +512,9 @@ void SettingsManager::save()
 	iniFile.WriteInt("admin", "secondary", m_pref_Secondary);
 	iniFile.WriteInt("admin", "SocketConnect", m_pref_EnableConnection);
 	iniFile.WriteInt("admin", "HTTPConnect", m_pref_EnableHTTPConnect);
+	iniFile.WriteInt("admin", "EnableTLS", m_pref_EnableTLS);
+	iniFile.WriteInt("admin", "TLSPort",   (int)m_pref_TLSPort);
+	iniFile.WriteString("admin", "TLSCertThumbprint", m_pref_TLSCertThumbprint);
 	iniFile.WriteInt("admin", "AutoPortSelect", m_pref_AutoPortSelect);
 	if (!m_pref_AutoPortSelect) {
 		iniFile.WriteInt("admin", "PortNumber", m_pref_PortNumber);
@@ -539,6 +563,7 @@ void SettingsManager::save()
 	iniFile.WriteInt("admin", "noscreensaver", m_pref_Noscreensaver);
 	iniFile.WriteInt("admin", "Secure", m_pref_Secure);
 	iniFile.WriteInt("admin", "MSLogonRequired", m_pref_RequireMSLogon);
+	iniFile.WriteInt("admin", "RequireMSLogonIII", m_pref_RequireMSLogonIII);
 	iniFile.WriteInt("admin", "NewMSLogon", m_pref_NewMSLogon);
 	iniFile.WriteInt("admin", "ReverseAuthRequired", m_pref_ReverseAuthRequired);
 	iniFile.WriteInt("admin", "ConnectPriority", m_pref_ConnectPriority);

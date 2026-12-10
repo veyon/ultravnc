@@ -78,12 +78,12 @@ FONT 11, "MS Shell Dlg", 400, 0, 0x0
 BEGIN
     DEFPUSHBUTTON   "确定",IDOK,215,56,54,16
     CONTROL         IDB_LOGO64,IDC_VNCLOGO,"Static",SS_BITMAP | SS_CENTERIMAGE,7,1,39,39
-    LTEXT           "UltraVNC Server 1.4.4.0-dev",IDC_VERSION,49,5,145,11
-    LTEXT           "Copyright (C) 2002-2024 UltraVNC Team Members",IDC_NAME,49,27,222,12
+    LTEXT           "UltraVNC Server 1.4.4.0-dev",IDC_VERSION,49,5,197,11
+    LTEXT           "Copyright (C) 2002-2024 UltraVNC Team Members",IDC_NAME,49,27,272,12
     LTEXT           "Website:",IDC_WWW2,15,65,31,9
-    LTEXT           "编译时间",IDC_BUILDTEXT,49,16,20,10
+    LTEXT           "编译时间",IDC_BUILDTEXT,49,16,21,10
     LTEXT           "BuildTime",IDC_BUILDTIME,72,16,92,10
-    LTEXT           "https://uvnc.com/",IDC_WWW,47,65,61,8
+    LTEXT           "https://uvnc.com/",IDC_WWW,47,65,126,8
     LTEXT           "配置文件: ",IDC_CONFIG_FILE,17,44,250,8
 END
 
@@ -95,7 +95,7 @@ BEGIN
     CTEXT           "",IDC_CAPTION_STATIC,7,6,209,15,NOT WS_VISIBLE
     LTEXT           "主机名[:端口]",IDC_HOSTNAME_STATIC,7,25,58,8,SS_CENTERIMAGE
     EDITTEXT        IDC_HOSTNAME_EDIT,90,22,121,14,ES_AUTOHSCROLL
-    LTEXT           "ID: (ID:1234546789)",IDC_CONNECTION_NUMBER_STATIC,7,46,74,8
+    LTEXT           "ID: (ID:1234546789)",IDC_CONNECTION_NUMBER_STATIC,7,46,81,8
     EDITTEXT        IDC_IDCODE,90,43,121,14,ES_AUTOHSCROLL
     DEFPUSHBUTTON   "确定",IDOK,90,67,46,14
     PUSHBUTTON      "取消",IDCANCEL,165,67,46,14
@@ -174,7 +174,7 @@ BEGIN
     CONTROL         "",IDC_CHECKG3L,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,127,56,16,8
     CONTROL         "",IDC_CHECKG3D,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,153,56,16,8
     GROUPBOX        "规则",IDC_STATIC,5,77,178,68
-    LTEXT           "组 1, 2 = 完全访问   组 3 = 只读",IDC_STATIC,16,88,162,8
+    LTEXT           "组 1, 2 = 完全访问   组 3 = 只读",IDC_STATIC,16,88,176,8
     LTEXT           "本地管理员始终有访问权限。",IDC_STATIC,8,100,174,41
     DEFPUSHBUTTON   "确定",IDOK,77,148,50,14
     PUSHBUTTON      "取消",IDCANCEL,132,148,50,14
@@ -361,27 +361,143 @@ END
 
 /////////////////////////////////////////////////////////////////////////////
 //
-// JAVAARCHIVE
+// JS
 //
 
-IDR_VNCVIEWER_JAR       JAVAARCHIVE             "res/vncviewer.jar"
+IDR_WEBVIEWER_CORE_BASE64_JS JS                      "../../../3rdparty/noVNC/core/base64.js"
+IDR_WEBVIEWER_CORE_CLIPBOARD_JS JS                   "../../../3rdparty/noVNC/core/clipboard.js"
 
-IDR_JAVAARCHIVE1        JAVAARCHIVE             "res/mslogon/VncViewer.jar"
+IDR_WEBVIEWER_CORE_CRYPTO_AES_JS JS                      "../../../3rdparty/noVNC/core/crypto/aes.js"
 
-#if defined(SC_20)
+IDR_WEBVIEWER_CORE_CRYPTO_BIGINT_JS JS                      "../../../3rdparty/noVNC/core/crypto/bigint.js"
+
+IDR_WEBVIEWER_CORE_CRYPTO_CRYPTO_JS JS                      "../../../3rdparty/noVNC/core/crypto/crypto.js"
+
+IDR_WEBVIEWER_CORE_CRYPTO_DES_JS JS                      "../../../3rdparty/noVNC/core/crypto/des.js"
+
+IDR_WEBVIEWER_CORE_CRYPTO_DH_JS JS                      "../../../3rdparty/noVNC/core/crypto/dh.js"
+
+IDR_WEBVIEWER_CORE_CRYPTO_MD5_JS JS                      "../../../3rdparty/noVNC/core/crypto/md5.js"
+
+IDR_WEBVIEWER_CORE_CRYPTO_RSA_JS JS                      "../../../3rdparty/noVNC/core/crypto/rsa.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_COPYRECT_JS JS                      "../../../3rdparty/noVNC/core/decoders/copyrect.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_H264_JS JS                      "../../../3rdparty/noVNC/core/decoders/h264.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_HEXTILE_JS JS                      "../../../3rdparty/noVNC/core/decoders/hextile.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_JPEG_JS JS                      "../../../3rdparty/noVNC/core/decoders/jpeg.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_RAW_JS JS                      "../../../3rdparty/noVNC/core/decoders/raw.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_RRE_JS JS                      "../../../3rdparty/noVNC/core/decoders/rre.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_TIGHT_JS JS                      "../../../3rdparty/noVNC/core/decoders/tight.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_TIGHTPNG_JS JS                      "../../../3rdparty/noVNC/core/decoders/tightpng.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_ZLIB_JS JS                      "../../../3rdparty/noVNC/core/decoders/zlib.js"
+
+IDR_WEBVIEWER_CORE_DECODERS_ZRLE_JS JS                      "../../../3rdparty/noVNC/core/decoders/zrle.js"
+
+IDR_WEBVIEWER_CORE_DEFLATOR_JS JS                      "../../../3rdparty/noVNC/core/deflator.js"
+
+IDR_WEBVIEWER_CORE_DISPLAY_JS JS                      "../../../3rdparty/noVNC/core/display.js"
+
+IDR_WEBVIEWER_CORE_ENCODINGS_JS JS                      "../../../3rdparty/noVNC/core/encodings.js"
+
+IDR_WEBVIEWER_CORE_INFLATOR_JS JS                      "../../../3rdparty/noVNC/core/inflator.js"
+
+IDR_WEBVIEWER_CORE_INPUT_DOMKEYTABLE_JS JS                      "../../../3rdparty/noVNC/core/input/domkeytable.js"
+
+IDR_WEBVIEWER_CORE_INPUT_FIXEDKEYS_JS JS                      "../../../3rdparty/noVNC/core/input/fixedkeys.js"
+
+IDR_WEBVIEWER_CORE_INPUT_GESTUREHANDLER_JS JS                      "../../../3rdparty/noVNC/core/input/gesturehandler.js"
+
+IDR_WEBVIEWER_CORE_INPUT_KEYBOARD_JS JS                      "../../../3rdparty/noVNC/core/input/keyboard.js"
+
+IDR_WEBVIEWER_CORE_INPUT_KEYSYM_JS JS                      "../../../3rdparty/noVNC/core/input/keysym.js"
+
+IDR_WEBVIEWER_CORE_INPUT_KEYSYMDEF_JS JS                      "../../../3rdparty/noVNC/core/input/keysymdef.js"
+
+IDR_WEBVIEWER_CORE_INPUT_UTIL_JS JS                      "../../../3rdparty/noVNC/core/input/util.js"
+
+IDR_WEBVIEWER_CORE_INPUT_VKEYS_JS JS                      "../../../3rdparty/noVNC/core/input/vkeys.js"
+
+IDR_WEBVIEWER_CORE_INPUT_XTSCANCODES_JS JS                      "../../../3rdparty/noVNC/core/input/xtscancodes.js"
+
+IDR_WEBVIEWER_CORE_RA2_JS JS                      "../../../3rdparty/noVNC/core/ra2.js"
+
+IDR_WEBVIEWER_CORE_RFB_JS JS                      "../../../3rdparty/noVNC/core/rfb.js"
+
+IDR_WEBVIEWER_CORE_UTIL_BROWSER_JS JS                      "../../../3rdparty/noVNC/core/util/browser.js"
+
+IDR_WEBVIEWER_CORE_UTIL_CURSOR_JS JS                      "../../../3rdparty/noVNC/core/util/cursor.js"
+
+IDR_WEBVIEWER_CORE_UTIL_ELEMENT_JS JS                      "../../../3rdparty/noVNC/core/util/element.js"
+
+IDR_WEBVIEWER_CORE_UTIL_EVENTS_JS JS                      "../../../3rdparty/noVNC/core/util/events.js"
+
+IDR_WEBVIEWER_CORE_UTIL_EVENTTARGET_JS JS                      "../../../3rdparty/noVNC/core/util/eventtarget.js"
+
+IDR_WEBVIEWER_CORE_UTIL_INT_JS JS                      "../../../3rdparty/noVNC/core/util/int.js"
+
+IDR_WEBVIEWER_CORE_UTIL_LOGGING_JS JS                      "../../../3rdparty/noVNC/core/util/logging.js"
+
+IDR_WEBVIEWER_CORE_UTIL_STRINGS_JS JS                      "../../../3rdparty/noVNC/core/util/strings.js"
+
+IDR_WEBVIEWER_CORE_WEBSOCK_JS JS                      "../../../3rdparty/noVNC/core/websock.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_UTILS_COMMON_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/utils/common.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_ADLER32_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/adler32.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_CONSTANTS_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/constants.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_CRC32_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/crc32.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_DEFLATE_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/deflate.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_GZHEADER_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/gzheader.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_INFFAST_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/inffast.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_INFLATE_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/inflate.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_INFTREES_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/inftrees.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_MESSAGES_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/messages.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_TREES_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/trees.js"
+
+IDR_WEBVIEWER_VENDOR_PAKO_LIB_ZLIB_ZSTREAM_JS JS                      "../../../3rdparty/noVNC/vendor/pako/lib/zlib/zstream.js"
+
+
 /////////////////////////////////////////////////////////////////////////////
 //
-// DLL
+// HTML
 //
 
-IDR_DLL1                DLL                     "res/ddengine.dll"
+IDR_WEBVIEWER_INDEX_HTML HTML                    "res/webviewer_index.html"
 
 
-/////////////////////////////////////////////////////////////////////////////
-//
-// ENCRYPTIONDLL
-//
-IDR_ENCRYPTIONDLL1      ENCRYPTIONDLL           "res/SecureVNCPlugin.dsm"
+#ifndef APSTUDIO_INVOKED
+	#if defined(SC_20)
+	/////////////////////////////////////////////////////////////////////////////
+	//
+	// DLL
+	//
+
+	IDR_DLL1                DLL                     "res/ddengine.dll"
+
+
+	/////////////////////////////////////////////////////////////////////////////
+	//
+	// ENCRYPTIONDLL
+	//
+	IDR_ENCRYPTIONDLL1      ENCRYPTIONDLL           "res/SecureVNCPlugin.dsm"
+	#endif
 #endif
 
 /////////////////////////////////////////////////////////////////////////////
@@ -674,7 +790,7 @@ BEGIN
     PUSHBUTTON      "启动",IDC_STARTREP,285,18,36,12
     LTEXT           "服务发起反向连接",IDC_STATIC,13,32,134,8
     EDITTEXT        IDC_SERVICE_COMMANDLINE,13,43,308,14,ES_AUTOHSCROLL
-    LTEXT           "-autoreconnect ID:1234 -connect [ip repeater]",IDC_STATIC,13,59,157,8
+    LTEXT           "-autoreconnect ID:1234 -connect [ip repeater]",IDC_STATIC,13,59,326,8
     CONTROL         "服务器发起的连接需要认证",IDC_REVERSEAUTH,
                     "Button",BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP,13,74,266,16
     GROUPBOX        "反向连接",IDC_STATIC,7,7,344,88
@@ -721,9 +837,9 @@ BEGIN
     CONTROL         "启用传入端口",IDC_CONNECT_SOCK,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,15,16,75,11
     CONTROL         "手动",IDC_SPECPORT,"Button",BS_AUTORADIOBUTTON,271,30,37,10
     CONTROL         "自动",IDC_PORTNO_AUTO,"Button",BS_AUTORADIOBUTTON,271,19,34,9
-    LTEXT           "RFB 端口",IDC_STATIC,160,17,36,8
+    LTEXT           "RFB 端口",IDC_STATIC,160,17,47,8
     EDITTEXT        IDC_PORTRFB,219,16,29,12,ES_AUTOHSCROLL
-    LTEXT           "HTTP 端口",IDC_STATIC,160,31,38,8
+    LTEXT           "HTTP 端口",IDC_STATIC,160,31,54,8
     EDITTEXT        IDC_PORTHTTP,219,30,29,12,ES_AUTOHSCROLL
     CONTROL         "启用 UltraVNC JavaViewer",IDC_CONNECT_HTTP,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,25,30,111,10
     CONTROL         "不执行任何操作",IDC_LOCKSETTING_NOTHING,"Button",BS_AUTORADIOBUTTON | WS_GROUP,20,82,48,11
@@ -779,17 +895,17 @@ BEGIN
     CONTROL         "系统钩子 (vnchook.dll)",IDC_HOOK,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,84,110,10
     CONTROL         "Mirror Driver (<= Windows 7)",IDC_DRIVER,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,100,205,10
     CONTROL         "低精度（涡轮速度）",IDC_TURBOMODE,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,68,112,10
-    PUSHBUTTON      "检查 MIRROR 驱动程序",IDC_CHECKDRIVER,13,156,92,11
+    PUSHBUTTON      "检查 MIRROR 驱动程序",IDC_CHECKDRIVER,13,156,104,11
     EDITTEXT        IDC_MAXCPU,54,176,40,14,ES_AUTOHSCROLL | ES_NUMBER
-    LTEXT           "Max CPU",IDC_STATIC,13,178,34,8
+    LTEXT           "Max CPU",IDC_STATIC,13,178,39,8
     LTEXT           "需要提升权限：服务或以管理员身份运行",IDC_STATICELEVATED,185,154,166,19
     CONTROL         "自动",IDC_AUTOCAPT1,"Button",BS_AUTORADIOBUTTON,97,116,31,10
     CONTROL         "Pixel",IDC_AUTOCAPT2,"Button",BS_AUTORADIOBUTTON,161,116,31,10
     CONTROL         "Blit",IDC_AUTOCAPT3,"Button",BS_AUTORADIOBUTTON,225,116,25,10
     LTEXT           "传统捕获",IDC_STATIC,13,116,54,8
     CONTROL         "",IDC_SLIDERFPS,"msctls_trackbar32",TBS_AUTOTICKS | TBS_TOP | WS_TABSTOP,71,130,133,12
-    LTEXT           "Max FPS",IDC_STATICFPS5,13,133,29,8
-    LTEXT           "60",IDC_STATICFPS,214,134,9,8
+    LTEXT           "Max FPS",IDC_STATICFPS5,13,133,54,8
+    LTEXT           "60",IDC_STATICFPS,214,134,19,8
     GROUPBOX        "屏幕捕获",IDC_STATIC,7,7,344,195
 END
 
@@ -817,12 +933,12 @@ BEGIN
     PUSHBUTTON      "删除",IDC_REMOVE_BUTTON,274,145,57,10
     PUSHBUTTON      "上移",IDC_MOVE_UP_BUTTON,274,158,57,10
     PUSHBUTTON      "下移",IDC_MOVE_DOWN_BUTTON,274,171,57,10
-    LTEXT           "Check the rules above:",IDC_STATIC,16,187,52,8
+    LTEXT           "Check the rules above:",IDC_STATIC,16,187,54,8
     EDITTEXT        IDC_IP_FOR_CHECK_EDIT,72,186,44,12,ES_AUTOHSCROLL | WS_GROUP
-    LTEXT           "[check result]",IDC_IP_CHECK_RESULT_LABEL,177,188,46,8
+    LTEXT           "[check result]",IDC_IP_CHECK_RESULT_LABEL,177,188,104,8
     PUSHBUTTON      "检查",IDC_CHECKIP,125,186,44,12
-    LTEXT           "Popup a timed messagebox to allow the user to allow/reject an incoming connect",IDC_STATIC,24,19,264,11
-    LTEXT           "Allow locked: no messagebox when screen is locked",IDC_STATIC,87,99,180,12
+    LTEXT           "Popup a timed messagebox to allow the user to allow/reject an incoming connect",IDC_STATIC,24,19,359,11
+    LTEXT           "Allow locked: no messagebox when screen is locked",IDC_STATIC,87,99,354,12
 END
 
 IDD_FORM_Notifications DIALOGEX 0, 0, 361, 211

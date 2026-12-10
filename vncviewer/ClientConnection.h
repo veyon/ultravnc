@@ -58,6 +58,7 @@ extern "C"
 #include <memory>
 #include "./directx/directxviewer.h"
 #include "FpsCounter.h"
+#include "WheelInput.h"
 #include "shellscalingapi.h"
 
 #ifdef _Gii
@@ -172,6 +173,9 @@ public:
 	int IsDormant(){ return m_dormant;};
 
 	void SendKeyEvent(CARD32 key, bool down);
+	// Types the LOCAL clipboard on the remote machine as Unicode key events
+	// (works where a clipboard cannot: e.g. the Windows sign-in screen).
+	void TypeClipboardAsKeystrokes();
 
 	// adzm 2010-09
 	void SendKeepAlive(bool bForce, bool bAsync);
@@ -253,7 +257,8 @@ private:
 	void AuthSessionSelect(); // adzm 2010-10
 	void AuthMsLogonI();
 	void AuthMsLogonII();
-	void AuthMsLogonIII();  // X25519 + AES-256-GCM (secure replacement for MS-Logon II)
+	void AuthMsLogonIII();  // X25519 key exchange, credentials still DES-CBC
+	void AuthMsLogonIV();   // X25519 + XChaCha20-Poly1305 AEAD (secure replacement for MS-Logon II/III)
 	void AuthSecureVNCPlugin();
 	void AuthSecureVNCPlugin_old();
 	////////////////////////////////////////////////
@@ -282,7 +287,15 @@ private:
 	//adzm 2010-09 - Now returns false if not processed
 	bool ProcessPointerEvent(int x, int y, DWORD keyflags, UINT msg);
  	void SubProcessPointerEvent(int x, int y, DWORD keyflags);
-	void ProcessMouseWheel(int delta); // RealVNC 335 method
+	void ProcessMouseWheel(unsigned axis, int delta);
+	bool WheelInputAllowed() const;
+	void SendWheelEvent(bool precise, unsigned axis, int delta);
+	void SetWheelSupport(WPARAM generation, bool enabled);
+	void ResetWheelInput();
+	omni_mutex m_wheelMutex;
+	WheelInput m_wheelInput;
+	ULONG_PTR m_wheelGeneration;
+	bool m_wheelConnectionActive; // Protected by m_wheelMutex.
 	void SendPointerEvent(int x, int y, int buttonMask);
     void ProcessKeyEvent(int virtkey, DWORD keyData);
 	//adzm 2010-09 - Ensure the mouse is moved to the last known spot
@@ -417,19 +430,19 @@ private:
 	void HandleZlibHexSubencodingStream8(int x, int y, int w, int h, int subencoding);
 	void HandleZlibHexSubencodingStream16(int x, int y, int w, int h, int subencoding);
 	void HandleZlibHexSubencodingStream32(int x, int y, int w, int h, int subencoding);
-	void HandleZlibHexSubencodingBuf8(int x, int y, int w, int h, int subencoding, unsigned char * buffer);
-	void HandleZlibHexSubencodingBuf16(int x, int y, int w, int h, int subencoding, unsigned char * buffer);
-	void HandleZlibHexSubencodingBuf32(int x, int y, int w, int h, int subencoding, unsigned char * buffer);
+	void HandleZlibHexSubencodingBuf8(int x, int y, int w, int h, int subencoding, unsigned char * buffer, unsigned int bufLen);
+	void HandleZlibHexSubencodingBuf16(int x, int y, int w, int h, int subencoding, unsigned char * buffer, unsigned int bufLen);
+	void HandleZlibHexSubencodingBuf32(int x, int y, int w, int h, int subencoding, unsigned char * buffer, unsigned int bufLen);
 	void ReadZlibHexRect(rfbFramebufferUpdateRectHeader *pfburh, bool zstd);
 
-	bool zlibDecompress(unsigned char *from_buf, unsigned char *to_buf, unsigned int count, unsigned int size, UltraVncZ * ultravncZ, bool zstd);
+	bool zlibDecompress(unsigned char *from_buf, unsigned char *to_buf, unsigned int count, unsigned int size, UltraVncZ * ultravncZ, bool zstd, unsigned int *pProduced = NULL);
 
 	// ClientConnectionClipboard.cpp
 	void ProcessLocalClipboardChange();
 	// adzm - 2010-07 - Extended clipboard
 	void UpdateRemoteClipboard(CARD32 overrideFlags = 0);
 	void UpdateRemoteClipboardCaps(bool bSavePreferences = false);
-	void RequestRemoteClipboard();
+	void RequestRemoteClipboard(CARD32 formats = clipText | clipRTF | clipHTML | clipDIB, bool automatic = false);
 	void UpdateLocalClipboard(char *buf, int len);
 	void SendClientCutText(char *str, int len);
 	void ReadServerCutText();
@@ -493,6 +506,7 @@ private:
 	// Modif sf@2002 - File Transfer
 	friend class FileTransfer;  
 	friend class TextChat;  
+	friend struct TLSPlugin;
 
 	// Modif sf@2002 - Server Scaling
 	bool SendServerScale(int nScale);
@@ -510,7 +524,7 @@ private:
 	int EncodingStatusWindow,OldEncodingStatusWindow;
 
     // 21 March 2008 jdp
-    void ReadServerState();
+    void ReadServerState(ULONG_PTR wheelGeneration);
 	// Utilities
 	void ReadMonitorInfo();
 
@@ -649,6 +663,7 @@ private:
 	char m_ms_user[256];  // act: add user storage for MS-Logon autoreconnect
 	char m_cmdlnUser[256]; // act: add user option on command line
 	char m_clearPasswd[256]; // Modif sf@2002
+	bool m_usedSavedVncPassword;
 
 	rfbPixelFormat m_myFormat, m_pendingFormat;
 	// protocol version in use.

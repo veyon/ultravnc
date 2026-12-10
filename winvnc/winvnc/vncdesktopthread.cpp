@@ -24,6 +24,17 @@ void testBench();
 wchar_t g_hookstring[16]=L"";
 bool PreConnect = false;
 
+// a running file transfer session only blocks desktop switches if the file transfer
+// does not run with the logged on user's impersonation token
+static bool IsFileTransferBusy(vncServer* server)
+{
+#ifdef FILETRANSFER_SUPPORT
+	return server->IsThereFileTransBusy(!settings->getFTUserImpersonation());
+#else
+	return server->IsThereFileTransBusy();
+#endif
+}
+
 inline bool
 ClipRect(int *x, int *y, int *w, int *h,
 	    int cx, int cy, int cw, int ch) {
@@ -329,7 +340,7 @@ bool vncDesktopThread::handle_display_change(HANDLE& threadHandle, rfb::Region2D
 			vnclog.Print(LL_INTERR, VNCLOG("m_hookswitch \n"));
 		if (m_desktop->requested_all_monitor!=m_desktop->m_buffer.IsAllMonitors()) 
 			vnclog.Print(LL_INTERR, VNCLOG("desktop switch %i %i \n"),m_desktop->requested_all_monitor,m_desktop->m_buffer.IsAllMonitors());
-		if (!m_server->IsThereFileTransBusy())
+		if (!IsFileTransferBusy(m_server))
 			if (desktopSelector::InputDesktopSelected()==0)
 				vnclog.Print(LL_INTERR, VNCLOG("++++InputDesktopSelected \n"));
 				
@@ -376,18 +387,21 @@ bool vncDesktopThread::handle_display_change(HANDLE& threadHandle, rfb::Region2D
 			// JnZn558
 			else {
 				if (m_desktop->m_old_monitor != m_desktop->m_current_monitor) {
-					if (m_desktop->m_old_monitor != MULTI_MON_ALL)
-						monitor_changed = true;
+					monitor_changed = true;
 					m_desktop->m_old_monitor = m_desktop->m_current_monitor;
 				}
 			}
+
+				BOOL clients_support_resize = m_server->AnyClientSupportsResize();
 
 				//*******************************************************
 				// Reinitialize buffers,color, etc
 				// monitor change, for non driver, use another buffer
 				//*******************************************************
-				if (!m_server->IsThereFileTransBusy())
-					if (m_desktop->m_displaychanged || desktopSelector::InputDesktopSelected()==0 || m_desktop->m_hookswitch || (monitor_changed && !m_desktop->m_screenCapture)) {
+				if (!IsFileTransferBusy(m_server))
+					if (desktopSelector::InputDesktopSelected()==0 || m_desktop->m_hookswitch ||
+						m_desktop->m_displaychanged ||
+						(monitor_changed && !m_desktop->m_screenCapture && clients_support_resize)) {
 						// Attempt to close the old hooks
 						// shutdown(true) driver is reinstalled without shutdown,(shutdown need a 640x480x8 switch)
 						vnclog.Print(LL_INTERR, VNCLOG("m_desktop->Shutdown"));
@@ -581,14 +595,16 @@ bool vncDesktopThread::handle_display_change(HANDLE& threadHandle, rfb::Region2D
 									m_desktop->m_ScreenOffsety = m_desktop->mymonitor[m_desktop->m_current_monitor].offsety;
 								}
 							}
-							m_server->SetNewSWSize(rc.right, rc.bottom, monitor_changed);//changed no lock ok
+							if (clients_support_resize)
+								m_server->SetNewSWSize(rc.right, rc.bottom, monitor_changed);//changed no lock ok
 							m_server->SetScreenOffset(m_desktop->m_ScreenOffsetx, m_desktop->m_ScreenOffsety, m_desktop->nr_monitors == 1);// no lock ok							
 						}
 					
 					if (monitor_changed && m_desktop->m_screenCapture)
 						{
 							monitor_changed=false;
-							m_server->SetNewSWSize(rc.right,rc.bottom,TRUE);
+							if (clients_support_resize)
+								m_server->SetNewSWSize(rc.right,rc.bottom,TRUE);
 						}
 			}// end lock
 	}
@@ -696,10 +712,23 @@ DWORD WINAPI ThreadCheckCursorUpdates(LPVOID lpParam)
 {
 	vncDesktopThread *dt = (vncDesktopThread *)lpParam;
 	POINT cursorpos;
+	HCURSOR lastcursor = NULL;
 	while (dt->looping)
 	{
-		if (GetCursorPos(&cursorpos) &&  ((cursorpos.x != dt->oldcursorpos.x) || (cursorpos.y != dt->oldcursorpos.y)))
-				SetEvent(dt->m_desktop->trigger_events[0]);		
+		bool wake = GetCursorPos(&cursorpos) && ((cursorpos.x != dt->oldcursorpos.x) || (cursorpos.y != dt->oldcursorpos.y));
+		// An application can change the cursor shape a moment after the pointer
+		// stopped (e.g. Excel's move cursor at a cell border). Wake the desktop
+		// thread on a new cursor handle too, so the shape change is sent without
+		// waiting for the next screen change, pointer move or wait timeout.
+		CURSORINFO ci;
+		ci.cbSize = sizeof(ci);
+		if (GetCursorInfo(&ci) && ci.hCursor != NULL && ci.hCursor != lastcursor) {
+			if (lastcursor != NULL)
+				wake = true;
+			lastcursor = ci.hCursor;
+		}
+		if (wake)
+			SetEvent(dt->m_desktop->trigger_events[0]);
 		Sleep(50);
 	}
 	return 0;
@@ -770,12 +799,13 @@ vncDesktopThread::run_undetached(void *arg)
 	POINT tempcursorpos;
 	GetCursorPos(&tempcursorpos);
 	oldcursorpos = rfb::Point(tempcursorpos);
-	// The driver gives smaller rectangles to check
-	// if Accuracy is 4 you eliminate pointer updates
+	// The driver gives exact rectangles to check: compare them in full
+	// (see the driver branch of the update loop)
+	// getTurboMode == low accurency parameter
 	if (m_desktop->VideoBuffer() && m_desktop->m_hookdriver)
 	{
 		m_server->SetBufferOffset(m_desktop->m_SWOffsetx, m_desktop->m_SWOffsety);
-		m_desktop->m_buffer.SetAccuracy(4);
+		m_desktop->m_buffer.SetAccuracy(settings->getTurboMode() ? 4 : 1);
 	}
 
 	//init vars
@@ -958,7 +988,7 @@ vncDesktopThread::run_undetached(void *arg)
 								//*******************************************************
 								// SCREEN DISPLAY HAS CHANGED, RESTART DRIVER (IF Used)
 								//*******************************************************
-								if (!m_server->IsThereFileTransBusy() && (!handle_display_change(threadHandle, rgncache, clipped_updates, updates))) {
+								if (!IsFileTransferBusy(m_server) && (!handle_display_change(threadHandle, rgncache, clipped_updates, updates))) {
 									//failed we need to quit thread
 									looping = false;
 									break;
@@ -992,6 +1022,16 @@ vncDesktopThread::run_undetached(void *arg)
 											m_desktop->m_hcursor = cinfo.hCursor;
 										}
 									}
+									else if (MyGetCursorInfo) {
+										// The pointer did not move, but the application may have
+										// changed the cursor shape since the last pass (see
+										// ThreadCheckCursorUpdates). Keep the last handle while
+										// the cursor is hidden (NULL).
+										MyCURSORINFO cinfo;
+										cinfo.cbSize=sizeof(MyCURSORINFO);
+										if (MyGetCursorInfo(&cinfo) && cinfo.hCursor != NULL)
+											m_desktop->m_hcursor = cinfo.hCursor;
+									}
 
 									//****************************************************************************
 									//************* Check for moved windows
@@ -1013,10 +1053,22 @@ vncDesktopThread::run_undetached(void *arg)
 									//************* driver  No polling
 									//****************************************************************************
 									else  {
-										if (cursormoved)
-											m_desktop->m_buffer.SetAccuracy(settings->getTurboMode() ? 2 : 1);
+										// Compare the driver's rectangles in full. With an accuracy
+										// divisor N, CheckRect compares only 1/N of each block row,
+										// moving the window by one step per row. A change that sits
+										// on every other row of a narrow column (the dotted XOR frame
+										// that Windows draws while dragging a window with "Show
+										// window contents while dragging" off) can then be missed
+										// on every row, and the stale pixels stay in the back buffer
+										// (and in every viewer, reconnects included) until something
+										// else repaints that area. The driver already limits the
+										// check to the changed rectangles, so sampling buys little.
+										if (!settings->getTurboMode())
+											m_desktop->m_buffer.SetAccuracy(1);
+										else if (cursormoved)
+											m_desktop->m_buffer.SetAccuracy(2);
 										else
-											m_desktop->m_buffer.SetAccuracy(settings->getTurboMode() ? 4 : 2);
+											m_desktop->m_buffer.SetAccuracy(4);
 									}
 									
 									
@@ -1209,6 +1261,14 @@ vncDesktopThread::run_undetached(void *arg)
 													checkrgn.assign_union(m_desktop->m_Cliprect);
 													fullframe = true;
 												}
+											}
+
+											// Force a full initial update so the viewer receives the entire
+											// current frame, avoiding the multi-monitor "initial black screen"
+											// where the first incremental update is empty.
+											if (!initialupdate) {
+												checkrgn.assign_union(m_desktop->m_Cliprect);
+												fullframe = true;
 											}
 
 											m_desktop->m_buffer.CheckRegion(changedrgn,cachedrgn, checkrgn, fullframe);

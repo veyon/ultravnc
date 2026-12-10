@@ -83,6 +83,57 @@ vncEncoder::SendEmptyCursorShape(VSocket *outConn)
 	return outConn->SendExactQueue((char *)&hdr, sizeof(hdr));
 }
 
+static BOOL
+IsMagentaLikePixel(BYTE *pixel, int bytes_pixel)
+{
+	if (bytes_pixel >= 3) {
+		int c0 = pixel[0];
+		int c1 = pixel[1];
+		int c2 = pixel[2];
+		return (c1 < 64) && (c0 > 64) && (c2 > 64) && (abs(c0 - c2) < 64);
+	}
+	if (bytes_pixel == 2) {
+		WORD pixel16 = *(WORD*)pixel;
+		return (pixel16 == 0xF81F || pixel16 == 0x7C1F);
+	}
+	return FALSE;
+}
+
+static BOOL
+HasCursorAlpha(const BYTE *pixels, int width, int height, int stride, int bytes_pixel)
+{
+	if (bytes_pixel != 4)
+		return FALSE;
+	for (int y = 0; y < height; y++)
+		for (int x = 0; x < width; x++)
+			if (pixels[y * stride + x * 4 + 3] != 0)
+				return TRUE;
+	return FALSE;
+}
+
+static BOOL
+RestoreAlphaCursorPixel(BYTE *pixel)
+{
+	const int alpha = pixel[3];
+	if (alpha == 0) {
+		memset(pixel, 0, 4);
+		return FALSE;
+	}
+
+	// DrawIconEx blended the cursor over magenta. Remove that
+	// background before converting its alpha to RichCursor's one-bit mask.
+	// Do not classify these pixels by color: anti-aliased black outlines can
+	// look magenta after blending and would otherwise be discarded.
+	for (int channel = 0; channel < 3; channel++) {
+		int value = pixel[channel] - (channel == 1 ? 0 : 255 - alpha);
+		if (value < 0) value = 0;
+		value = (value * 255 + alpha / 2) / alpha;
+		pixel[channel] = (BYTE)(value > 255 ? 255 : value);
+	}
+	pixel[3] = 255;
+	return TRUE;
+}
+
 BOOL
 vncEncoder::SendCursorShape(VSocket *outConn, vncDesktop *desktop)
 {
@@ -228,6 +279,7 @@ vncEncoder::SendCursorShape(VSocket *outConn, vncDesktop *desktop)
 			while (bytes_row % sizeof(DWORD))
 				bytes_row++;
 			const int packed_width_bytes = workMaskWidthBytes;
+			const BOOL hasAlpha = HasCursorAlpha(cbits, width, height, bytes_row, bytes_pixel);
 			
 			for (int y = 0; y < height; y++) {
 				BYTE *srcRow = cbits + y * bytes_row;
@@ -250,7 +302,8 @@ vncEncoder::SendCursorShape(VSocket *outConn, vncDesktop *desktop)
 						isMagenta = (pixel16 == 0xF81F || pixel16 == 0x7C1F);
 					}
 					
-					if (!isMagenta) {
+					const BOOL visible = hasAlpha ? RestoreAlphaCursorPixel(pixel) : !isMagenta;
+					if (visible) {
 						// Visible pixel - set mask bit
 						dstRow[dstByteIdx] |= bitmask;
 					} else {
@@ -368,37 +421,26 @@ vncEncoder::FixCursorMask(BYTE *mbits, BYTE *cbits,
             }
         }
     } else if (isColorCursor) {
-        // For color cursors: Magenta (RGB 255,0,255) is used as transparency key
+        // Generate the mask from the color buffer. Pixels close to the magenta
+        // background (including its anti-aliased one-pixel shadow ring) are
+        // treated as transparent; this removes the purple halo on cursors such
+        // as the hand, Busy and Working in Background pointers.
         int bytes_pixel = m_localformat.bitsPerPixel / 8;
         int bytes_row = width * bytes_pixel;
         while (bytes_row % sizeof(DWORD))
             bytes_row++;
+        const BOOL hasAlpha = HasCursorAlpha(cbits, width, height, bytes_row, bytes_pixel);
 
         BYTE bitmask;
         for (y = 0; y < height; y++) {
             bitmask = 0x80;
             for (x = 0; x < width; x++) {
                 BYTE *pixel = &cbits[y * bytes_row + x * bytes_pixel];
-                BOOL isMagenta = FALSE;
 
-                // Check if pixel is magenta (transparency key)
-                if (bytes_pixel == 4) {
-                    // 32-bit BGRA: B=255, G=0, R=255 (or RGBA: R=255, G=0, B=255)
-                    isMagenta = (pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 255) ||
-                                (pixel[2] == 255 && pixel[1] == 0 && pixel[0] == 255);
-                } else if (bytes_pixel == 3) {
-                    // 24-bit BGR or RGB
-                    isMagenta = (pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 255);
-                } else if (bytes_pixel == 2) {
-                    // 16-bit: magenta would be specific bit pattern
-                    WORD pixel16 = *(WORD*)pixel;
-                    // For RGB565: R=31, G=0, B=31 -> 0xF81F
-                    // For RGB555: R=31, G=0, B=31 -> 0x7C1F
-                    isMagenta = (pixel16 == 0xF81F || pixel16 == 0x7C1F);
-                }
-
-                if (isMagenta) {
-                    // Transparent pixel - clear mask bit and set color to black
+                const BOOL visible = hasAlpha ? RestoreAlphaCursorPixel(pixel)
+                    : !IsMagentaLikePixel(pixel, bytes_pixel);
+                if (!visible) {
+                    // Transparent - clear mask bit and set color to black
                     mbits[y * packed_width_bytes + x / 8] &= ~bitmask;
                     memset(pixel, 0, bytes_pixel);
                 } else {

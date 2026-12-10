@@ -34,6 +34,7 @@
 #include "stdhdrs.h"
 #include "vncviewer.h"
 #include "FileTransfer.h"
+#include "ViewerBounds.h"
 #include "Exception.h"
 #include "commctrl.h"
 #include "shlobj.h"
@@ -528,6 +529,8 @@ void FileTransfer::ProcessFileTransferMsg(void)
 	
 	rfbFileTransferMsg ft;
 	m_pCC->ReadExact(((char *) &ft) + m_pCC->m_nTO, sz_rfbFileTransferMsg - m_pCC->m_nTO);
+	if (!ViewerBounds::payload(Swap32IfLE(ft.length)))
+		throw ErrorException(L"File-transfer payload exceeds size limit.");
 
 	switch (ft.contentType)
 	{
@@ -2164,7 +2167,9 @@ void FileTransfer::ReceiveDirectoryItem(HWND hWnd, UINT nLen, bool fUnicodeEntry
 		if (nLen > sizeof(WIN32_FIND_DATAW)) return;
 		WIN32_FIND_DATAW fdW;
 		memset(&fdW, 0, sizeof(fdW));
-		m_pCC->ReadString((char *)&fdW, nLen);
+		m_pCC->ReadExact((char *)&fdW, nLen);
+		if (wmemchr(fdW.cFileName, L'\0', _countof(fdW.cFileName)) == NULL)
+			throw ErrorException(L"Unterminated directory filename.");
 		memset(&m_fd, 0, sizeof(WIN32_FIND_DATA));
 		m_fd.dwFileAttributes  = fdW.dwFileAttributes;
 		m_fd.ftCreationTime    = fdW.ftCreationTime;
@@ -2178,7 +2183,8 @@ void FileTransfer::ReceiveDirectoryItem(HWND hWnd, UINT nLen, bool fUnicodeEntry
 	}
 	else
 	{
-		if ((nLen + 1) > sizeof(m_szFileSpec)) return;
+		if (nLen >= sizeof(m_szFileSpec) || nLen > sizeof(m_fd))
+			throw ErrorException(L"Remote directory entry exceeds size limit.");
 		// Read the File/Directory full info
 		m_pCC->ReadString((char *)m_szFileSpec, nLen);
 		memset(&m_fd, '\0', sizeof(WIN32_FIND_DATA));
@@ -2261,7 +2267,8 @@ void FileTransfer::ListRemoteDrives(HWND hWnd, UINT nLen)
 	TCHAR szType[32];
 	UINT nIndex = 0;
 
-	if ((nLen + 1) > sizeof(szDrivesList)) return;
+	if (nLen >= sizeof(szDrivesList))
+		throw ErrorException(L"Remote drive list exceeds size limit.");
 
 	m_pCC->ReadString(szDrivesList, nLen);
 
@@ -2272,9 +2279,11 @@ void FileTransfer::ListRemoteDrives(HWND hWnd, UINT nLen)
 	SetDlgItemTextW(hWnd, IDC_CURR_REMOTE, L"");
 
 	// Fill the tree with the remote drives
-	while (nIndex < nLen - 3)
+	while (ViewerBounds::range(nIndex, 4, nLen))
 	{
-		strcpy_s(szDriveA, 4, szDrivesList + nIndex);
+		if (szDrivesList[nIndex + 3] != '\0')
+			throw ErrorException(L"Invalid remote drive record.");
+		memcpy(szDriveA, szDrivesList + nIndex, sizeof(szDriveA));
 		MultiByteToWideChar(CP_ACP, 0, szDriveA, -1, szDrive, 4);
 		nIndex += 4;
 
@@ -2661,19 +2670,6 @@ void FileTransfer::RequestRemoteFile(LPSTR szRemoteFileName)
 	return;
 }
 
-bool endsWith(const char* str, const char* ending) {
-	if (str == nullptr || ending == nullptr)
-		return false;
-
-	size_t strLength = strlen(str);
-	size_t endingLength = strlen(ending);
-
-	if (endingLength > strLength)
-		return false;
-
-	return (strcmp(str + strLength - endingLength, ending) == 0);
-}
-
 //
 // Receive a file
 //
@@ -2694,6 +2690,8 @@ bool FileTransfer::ReceiveFile(unsigned long lSize, UINT nLen)
 	ft.size = Swap32IfLE(0);
 	ft.length = Swap32IfLE(0);
 
+	if (!ViewerBounds::payload(nLen))
+		throw ErrorException(L"Invalid remote filename length.");
 	char *szRemoteFileName = new char [nLen+1];
 	if (szRemoteFileName == NULL) return false;
 	memset(szRemoteFileName, 0, nLen+1);
@@ -2755,8 +2753,15 @@ bool FileTransfer::ReceiveFile(unsigned long lSize, UINT nLen)
 	unsigned long dwFreeKBytes=0;
 	//security requested filename must be the received filename
 	if (strcmp(szRemoteFileName, szRemoteFileNameRequested) != NULL) {
-		if (!endsWith(szRemoteFileName, ".zip"))
+		// Only a "[ name ]" directory request may be answered with a
+		// differently-named reply: the !UVNCDIR-...zip built for that
+		// directory. Anything else is rejected.
+		if (!IsExpectedDirZipReply(szRemoteFileName, szRemoteFileNameRequested, m_fServerSupportsUnicode, UsingOldProtocol()))
+		{
+			delete [] szRemoteFileName;
+			m_fFileDownloadError = true;
 			return false;
+		}
 	}
 
 	// Check free space using Unicode API on the destination drive root
@@ -3280,6 +3285,25 @@ bool FileTransfer::UnzipPossibleDirectory(LPCWSTR szFileName)
 #endif
 		}
 
+		// Security: the final folder name comes from the server. It must be a
+		// single plain folder name - reject "..", path separators, drive
+		// specifiers and trailing dots/spaces before extracting anything.
+		WCHAR szDirNameW2[MAX_PATH * 4];
+		MultiByteToWideChar(CP_ACP, 0, szDirName, -1, szDirNameW2, MAX_PATH * 4);
+		const WCHAR* szEffectiveNameW = (wcslen(szFinalDirNameW) > 0) ? szFinalDirNameW : szDirNameW2;
+		if (!IsSafeFileNameW(szEffectiveNameW))
+		{
+#if DEBUG_FT
+			OutputDebugStringW(L"  REJECTED unsafe dir name: "); OutputDebugStringW(szEffectiveNameW); OutputDebugStringW(L"\n");
+#endif
+			DeleteFileW(szFileName);
+			m_fFileDownloadError = true;
+			wchar_t szStatusErr[512];
+			_snwprintf_s(szStatusErr, 512, _TRUNCATE, L" %s < %s >", sz_H12, szEffectiveNameW);
+			SetStatus(szStatusErr);
+			return true;
+		}
+
 		// Extract to ASCII temp name, then rename to Unicode
 		char szExtractName[64];
 		sprintf_s(szExtractName, "UVNCTMP%08X", GetTickCount());
@@ -3369,20 +3393,36 @@ bool FileTransfer::UnzipPossibleDirectory(LPCWSTR szFileName)
 			MultiByteToWideChar(CP_ACP, 0, szExtractName, -1, szExtractNameW, 64);
 			_snwprintf_s(szExtractPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentPathW, szExtractNameW);
 
-			if (wcslen(szFinalDirNameW) > 0)
-				_snwprintf_s(szFinalPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentPathW, szFinalDirNameW);
-			else
-			{
-				WCHAR szDirNameW2[MAX_PATH * 4];
-				MultiByteToWideChar(CP_ACP, 0, szDirName, -1, szDirNameW2, MAX_PATH * 4);
-				_snwprintf_s(szFinalPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentPathW, szDirNameW2);
-			}
+			_snwprintf_s(szFinalPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentPathW, szEffectiveNameW);
 #if DEBUG_FT
 			OutputDebugStringW(L"  Renaming:\n    From: "); OutputDebugStringW(szExtractPathW);
 			OutputDebugStringW(L"\n    To: "); OutputDebugStringW(szFinalPathW); OutputDebugStringW(L"\n");
 #endif
-			
-			BOOL bMoved = MoveFileW(szExtractPathW, szFinalPathW);
+
+			// Security: the resolved destination must be a direct child of
+			// the download folder.
+			BOOL bMoved = FALSE;
+			if (IsDirectChildPathW(szParentPathW, szFinalPathW))
+			{
+				bMoved = MoveFileW(szExtractPathW, szFinalPathW);
+				if (!bMoved)
+				{
+					// Destination folder already exists: merge extracted content into it
+					DWORD dwDstAttr = GetFileAttributesW(szFinalPathW);
+					if (dwDstAttr != INVALID_FILE_ATTRIBUTES && (dwDstAttr & FILE_ATTRIBUTE_DIRECTORY))
+						bMoved = MoveDirContentsInto(szExtractPathW, szFinalPathW);
+				}
+			}
+			else
+			{
+				m_fFileDownloadError = true;
+			}
+			if (!bMoved)
+			{
+				wchar_t szStatusW7[MAX_PATH * 4 + 64];
+				_snwprintf_s(szStatusW7, MAX_PATH * 4 + 64, _TRUNCATE, L" %s < %s >", sz_H12, szFinalPathW);
+				SetStatus(szStatusW7);
+			}
 #if DEBUG_FT
 		if (!bMoved)
 		{
@@ -3861,6 +3901,12 @@ int FileTransfer::ZipPossibleDirectory(LPSTR szSrcFileName)
 bool FileTransfer::ReceiveDestinationFileChecksums(int nSize, UINT nLen)
 {
 //	vnclog.Print(0, _T("ReceiveDestinationFileChecksums\n"));
+	if (!ViewerBounds::payload(nLen) || nLen % 4 != 0)
+		throw ErrorException(L"Invalid checksum payload length.");
+	delete [] m_lpCSBuffer;
+	m_lpCSBuffer = NULL;
+	m_nCSBufferSize = 0;
+	m_nCSOffset = 0;
 	m_lpCSBuffer = new char [nLen+1]; //nSize
 	if (m_lpCSBuffer == NULL) 
 	{
@@ -3895,6 +3941,8 @@ bool FileTransfer::SendFile(long lSize, UINT nLen)
 	 OutputDebugStringW(debugMsg);}
 #endif
 
+	if (!ViewerBounds::payload(nLen))
+		throw ErrorException(L"Invalid remote filename length.");
 	char *szRemoteFileName = new char [nLen+1];
 	if (szRemoteFileName == NULL) return false;
 	memset(szRemoteFileName, 0, nLen+1);
@@ -4062,7 +4110,7 @@ bool FileTransfer::SendFileChunk()
 		// if Checksums are available for this file
 		if (m_lpCSBuffer != NULL)
 		{
-			if (m_nCSOffset < m_nCSBufferSize)
+			if (ViewerBounds::range(m_nCSOffset, 4, m_nCSBufferSize))
 			{
 				memcpy(&nCS, &m_lpCSBuffer[m_nCSOffset], 4);
 				if (nCS != 0)
@@ -4448,6 +4496,8 @@ void FileTransfer::RenameRemoteFileOrDirectory(LPSTR szCurrentName, LPSTR szNewN
 //
 bool FileTransfer::CreateRemoteDirectoryFeedback(long lSize, UINT nLen)
 {
+	if (!ViewerBounds::payload(nLen))
+		throw ErrorException(L"Invalid remote filename length.");
 	char *szRemoteName = new char [nLen+1];
 	if (szRemoteName == NULL) return false;
 	memset(szRemoteName, 0, nLen+1);
@@ -4480,6 +4530,8 @@ bool FileTransfer::CreateRemoteDirectoryFeedback(long lSize, UINT nLen)
 //
 bool FileTransfer::DeleteRemoteFileFeedback(long lSize, UINT nLen)
 {
+	if (!ViewerBounds::payload(nLen))
+		throw ErrorException(L"Invalid remote filename length.");
 	char *szRemoteName = new char [nLen+1];
 	if (szRemoteName == NULL) return false;
 	memset(szRemoteName, 0, nLen+1);
@@ -4521,6 +4573,8 @@ bool FileTransfer::RenameRemoteFileOrDirectoryFeedback(long lSize, UINT nLen)
 {
 	if (nLen <= 0) return false;
 
+	if (!ViewerBounds::payload(nLen))
+		throw ErrorException(L"Invalid remote filename length.");
 	char *szContent = new char [nLen+1];
 	if (szContent == NULL) return false;
 	memset(szContent, 0, nLen+1);
@@ -5414,49 +5468,59 @@ BOOL CALLBACK FileTransfer::FileTransferDlgProc(  HWND hWnd,  UINT uMsg,  WPARAM
 				GetDlgItemTextW(hWnd, IDC_CURR_LOCAL, szCurrLocalW, MAX_PATH);
 				if (!wcslen(szCurrLocalW)) break;
 
-				int nSelected = -1;
-
 				HWND hWndLocalList = GetDlgItem(hWnd, IDC_LOCAL_FILELIST);
 
-				nSelected = ListView_GetSelectedCount(hWndLocalList);
-				if (nSelected == 0 || nSelected > 1)
+				int nSelected = ListView_GetSelectedCount(hWndLocalList);
+				if (nSelected == 0)
 				{
-					yesUVNCMessageBox(m_hInstResDLL, _this->hWnd, sz_M1, sz_M2, MB_ICONINFORMATION);
+					yesUVNCMessageBox(m_hInstResDLL, _this->hWnd, sz_H46, sz_H47, MB_ICONINFORMATION);
 					break; 
 				}
 
-				nSelected = ListView_GetNextItem(hWndLocalList, -1, LVNI_SELECTED);
-				LVITEMW ItemW;
-				memset(&ItemW, 0, sizeof(ItemW));
-				ItemW.mask = LVIF_PARAM;
-				ItemW.iItem = nSelected;
-				SendMessageW(hWndLocalList, LVM_GETITEMW, 0, (LPARAM)&ItemW);
-				std::wstring* pNameW = reinterpret_cast<std::wstring*>(ItemW.lParam & ~(LPARAM)FT_LPARAM_UNREADABLE);
-				if (!pNameW) break;
-				const WCHAR* szSelW = pNameW->c_str();
-				bool isDir = (szSelW[0] == L'[' && szSelW[1] != L'.');
-				WCHAR szFullPathW[MAX_PATH * 4];
-				wcscpy_s(szFullPathW, szCurrLocalW);
-				wcscat_s(szFullPathW, szSelW);
-
-				if (_this->m_nConfirmAnswer == CONFIRM_YES || _this->m_nConfirmAnswer == CONFIRM_NO)
+				int nCount = ListView_GetItemCount(hWndLocalList);
+				_this->m_nConfirmAnswer = CONFIRM_YES;
+				_this->m_nDeleteCount = 0;
+				for (int i = 0; i < nCount; i++)
 				{
-					wchar_t szMes[MAX_PATH + 96];
-					_snwprintf_s(szMes, MAX_PATH+96, _TRUNCATE, L"%s\n\n< %s > ?\n", isDir ? sz_H95 : sz_H48, szSelW);
-					_this->DoFTConfirmDialog(isDir ? sz_H94 : sz_H47, szMes);
-					if (_this->m_nConfirmAnswer == CONFIRM_NO)
-						break;
-					if (_this->m_nConfirmAnswer == CONFIRM_NOALL)
-						break;
+					if(ListView_GetItemState(hWndLocalList, i, LVIS_SELECTED) & LVIS_SELECTED)
+					{
+						LVITEMW ItemW;
+						memset(&ItemW, 0, sizeof(ItemW));
+						ItemW.mask = LVIF_PARAM;
+						ItemW.iItem = i;
+						SendMessageW(hWndLocalList, LVM_GETITEMW, 0, (LPARAM)&ItemW);
+						std::wstring* pNameW = reinterpret_cast<std::wstring*>(ItemW.lParam & ~(LPARAM)FT_LPARAM_UNREADABLE);
+						if (!pNameW) continue;
+						const WCHAR* szSelW = pNameW->c_str();
+						bool isDir = (szSelW[0] == L'[' && szSelW[1] != L'.');
+						
+						if (_this->m_nConfirmAnswer == CONFIRM_YES || _this->m_nConfirmAnswer == CONFIRM_NO)
+						{
+							wchar_t szMes[MAX_PATH + 96];
+							_snwprintf_s(szMes, MAX_PATH+96, _TRUNCATE, L"%s\n\n< %s > ?\n", isDir ? sz_H95 : sz_H48, szSelW);
+							_this->DoFTConfirmDialog(isDir ? sz_H94 : sz_H47, szMes);
+							if (_this->m_nConfirmAnswer == CONFIRM_NO)
+								continue;
+							if (_this->m_nConfirmAnswer == CONFIRM_NOALL)
+								break;
+						}
+						
+						WCHAR szFullPathW[MAX_PATH * 4];
+						wcscpy_s(szFullPathW, MAX_PATH * 4, szCurrLocalW);
+						wcscat_s(szFullPathW, MAX_PATH * 4, szSelW);
+						
+						if (!_this->DeleteFileOrDirectory(szFullPathW))
+						{
+							_snwprintf_s(szMes, MAX_PATH+96, _TRUNCATE, L"%s < %s >", isDir ? sz_H97 : sz_H49, szFullPathW);
+							_this->SetStatus(szMes);
+							continue;
+						}
+						_snwprintf_s(szMes, MAX_PATH * 4 + 96, _TRUNCATE, L"%s < %s > %s", isDir ? sz_H31 : sz_H17, szFullPathW, sz_H50);
+						_this->SetStatus(szMes);
+						_this->m_nDeleteCount++;
+					}
 				}
-				if (!_this->DeleteFileOrDirectory(szFullPathW))
-				{
-					_snwprintf_s(szMes, MAX_PATH+96, _TRUNCATE, L"%s < %s >", isDir ? sz_H97 : sz_H49, szFullPathW);
-					_this->SetStatus(szMes);
-					break;
-				}
-				_snwprintf_s(szMes, MAX_PATH * 4 + 96, _TRUNCATE, L"%s < %s > %s", isDir ? sz_H31 : sz_H17, szFullPathW, sz_H50);
-				_this->SetStatus(szMes);
+				// Refresh the local list view after deleting multiple files
 				FTListViewClear(GetDlgItem(hWnd, IDC_LOCAL_FILELIST));
 				_this->PopulateLocalListBoxW(hWnd, L"");
 			}
@@ -5465,24 +5529,29 @@ BOOL CALLBACK FileTransfer::FileTransferDlgProc(  HWND hWnd,  UINT uMsg,  WPARAM
 				if (_this->m_fFileCommandPending) break;
 				HWND hWndRemoteList = GetDlgItem(hWnd, IDC_REMOTE_FILELIST);
 
-				int nSelected = -1;
-
 				WCHAR szCurrRemoteW[MAX_PATH * 4];
 				GetDlgItemTextW(hWnd, IDC_CURR_REMOTE, szCurrRemoteW, MAX_PATH * 4);
 				if (!wcslen(szCurrRemoteW)) break;
+
+				int nSelected = ListView_GetSelectedCount(hWndRemoteList);
+				if (nSelected == 0)
+				{
+					yesUVNCMessageBox(m_hInstResDLL, _this->hWnd, sz_H46, sz_H47, MB_ICONINFORMATION);
+					break; 
+				}
 
 				int nCount = ListView_GetItemCount(hWndRemoteList);
 				_this->m_nConfirmAnswer = CONFIRM_YES;
 				_this->m_nDeleteCount = 0;
 				std::vector<std::string> pathsToDelete; // UTF-8 paths
-				for (nSelected = 0; nSelected < nCount; nSelected++)
+				for (int i = 0; i < nCount; i++)
 				{
-					if(ListView_GetItemState(hWndRemoteList, nSelected, LVIS_SELECTED) & LVIS_SELECTED)
+					if(ListView_GetItemState(hWndRemoteList, i, LVIS_SELECTED) & LVIS_SELECTED)
 					{
 						LVITEMW ItemW;
 						memset(&ItemW, 0, sizeof(ItemW));
 						ItemW.mask = LVIF_PARAM;
-						ItemW.iItem = nSelected;
+						ItemW.iItem = i;
 						SendMessageW(hWndRemoteList, LVM_GETITEMW, 0, (LPARAM)&ItemW);
 						std::wstring* pNameW = reinterpret_cast<std::wstring*>(ItemW.lParam & ~(LPARAM)FT_LPARAM_UNREADABLE);
 						if (!pNameW) continue;
@@ -5498,16 +5567,20 @@ BOOL CALLBACK FileTransfer::FileTransferDlgProc(  HWND hWnd,  UINT uMsg,  WPARAM
 							if (_this->m_nConfirmAnswer == CONFIRM_NOALL)
 								break;
 						}
-						_this->m_fFileCommandPending = true;
 						// Build full Unicode path (dir + filename) then convert to UTF-8 for server
 						WCHAR szFullW[MAX_PATH * 4];
-						wcscpy_s(szFullW, szCurrRemoteW);
-						wcscat_s(szFullW, szSelW);
+						wcscpy_s(szFullW, MAX_PATH * 4, szCurrRemoteW);
+						wcscat_s(szFullW, MAX_PATH * 4, szSelW);
 						char szFullPathUTF8[MAX_PATH * 3];
 						WideCharToMultiByte(CP_UTF8, 0, szFullW, -1, szFullPathUTF8, MAX_PATH * 3, NULL, NULL);
 						_this->m_nDeleteCount++;
 						pathsToDelete.push_back(std::string(szFullPathUTF8));
 					}
+				}
+				// Set command pending only once after collecting all paths
+				if (!pathsToDelete.empty())
+				{
+					_this->m_fFileCommandPending = true;
 				}
 				for (auto& path : pathsToDelete)
 				{
@@ -6261,6 +6334,7 @@ int FileTransfer::DoFTConfirmDialog(LPWSTR szTitle, LPWSTR szComment)
 	extern HINSTANCE m_hInstResDLL;
 	wcscpy_s(m_szFTConfirmTitle, szTitle);
 	wcscpy_s(m_szFTConfirmComment, szComment);
+	m_nConfirmAnswer = CONFIRM_NO;
 	return DialogBoxParam(m_hInstResDLL, DIALOG_MAKEINTRESOURCE(IDD_FTCONFIRM_DLG), hWnd, (DLGPROC) FTConfirmDlgProc, (LONG_PTR) this);
 }
 

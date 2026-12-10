@@ -47,37 +47,37 @@ void SessionDialog::InitTab(HWND hwnd)
 	m_hTab = GetDlgItem(hwnd, IDC_TAB);
 	TCITEM item;
 	item.mask = TCIF_TEXT;
-	wchar_t szTabName[64];
+	TCHAR szTabName[64];
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_ENCODERS, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_ENCODERS, szTabName, sizeof(szTabName)/sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 0, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_INPUT, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_INPUT, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 1, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_DISPLAY, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_DISPLAY, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 2, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_MISC, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_MISC, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 3, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_SECURITY, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_SECURITY, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 4, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_QUICKENC, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_QUICKENC, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 5, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_LISTEN, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_LISTEN, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 6, &item);
 
-	LoadStringW(m_hInstResDLL, IDS_TAB_CONF, szTabName, 64);
+	LoadStringW(m_hInstResDLL, IDS_TAB_CONF, szTabName, sizeof(szTabName) / sizeof(TCHAR));
 	item.pszText = szTabName;
 	TabCtrl_InsertItem(m_hTab, 7, &item);
 	// Use m_hInstResDLL for dialog resources (translated dialogs)
@@ -912,9 +912,9 @@ void SessionDialog::setDisplays()
 			resolutionMap.insert(make_pair(make_pair(dm.dmPelsWidth, dm.dmPelsHeight), dm.dmBitsPerPel));
 	}
 	HWND slider = GetDlgItem(DisplayHwnd, IDC_SLIDERRES);
-	SendMessage(slider, TBM_SETRANGE, (WPARAM)1, (LPARAM)MAKELONG(0, resolutionMap.size() - 1));
+	int mapSize = (int)resolutionMap.size();
+	SendMessage(slider, TBM_SETRANGE, (WPARAM)1, (LPARAM)MAKELONG(0, mapSize > 0 ? mapSize - 1 : 0));
 	SendMessage(slider, TBM_SETTICFREQ, 1, 10);
-	//int mapSize = resolutionMap.size() -1;
 	map<pair<int, int>, int>::iterator itr;
 	int it = 0;
 	int pos = 0;
@@ -932,8 +932,17 @@ void SessionDialog::setDisplays()
 	}
 	SendMessage(slider, TBM_SETPOS, true, pos);
 	TCHAR temp[250];
-	_stprintf_s(temp, _T("%d x %d"), (itr->first).first, (itr->first).second);
-	SetDlgItemText(DisplayHwnd, IDC_RES, temp);
+	if (itr != resolutionMap.end())
+	{
+		_stprintf_s(temp, _T("%d x %d"), (itr->first).first, (itr->first).second);
+		SetDlgItemText(DisplayHwnd, IDC_RES, temp);
+	}
+	else if (!resolutionMap.empty())
+	{
+		itr = resolutionMap.begin();
+		_stprintf_s(temp, _T("%d x %d"), (itr->first).first, (itr->first).second);
+		SetDlgItemText(DisplayHwnd, IDC_RES, temp);
+	}
 }
 
 void SessionDialog::InitDlgProcDisplay()

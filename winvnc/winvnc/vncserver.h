@@ -137,6 +137,7 @@ public:
 	UINT getNumberViewers();
 
 	virtual BOOL All_clients_initialalized();
+	virtual BOOL AnyClientSupportsResize();
 	void initialCapture_done();
 
 	// Lock to protect the client list from concurrency - lock when reading/updating client list
@@ -246,7 +247,7 @@ public:
 	virtual bool IsThereAUltraEncodingClient();
 	virtual bool IsThereAUltra2EncodingClient();
 	virtual bool IsEncoderSet();
-	virtual bool IsThereFileTransBusy();
+	virtual bool IsThereFileTransBusy(bool includeSession = true);
 
 
 	// sf@2003 - AutoReconnect
@@ -320,6 +321,7 @@ protected:
 	vncSockConnect		*m_socketConn;
 #ifdef HTTP_SUPPORT
 	vncHTTPConnect		*m_httpConn;
+	vncHTTPConnect		*m_httpsConn;
 	BOOL				m_enableHttpConn;
 #endif
 
@@ -379,6 +381,9 @@ protected:
     BOOL m_fSendExtraMouse;
 	bool KillAuthClientsBuzy;	
 	BOOL sethook;
+#ifdef DSM_SUPPORT
+	BOOL m_pendingDSMPlugin;
+#endif
 	
 };
 

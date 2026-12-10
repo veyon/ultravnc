@@ -13,6 +13,8 @@
 #include "vncviewer.h"
 #include "ClientConnection.h"
 #include "Exception.h"
+#include "ViewerJpegSource.h"
+#include <memory>
 
 #define TIGHT_MIN_TO_COMPRESS 12
 #define TIGHT_BUFFER_SIZE (2048 * 200)
@@ -25,6 +27,16 @@ void ClientConnection::ReadTightRect(rfbFramebufferUpdateRectHeader *pfburh, boo
       vnclog.Print(0, _T("Invalid number of bits per pixel: %d\n"),
                  m_myFormat.bitsPerPixel);
     return;
+  }
+
+  // Hardening: reject malformed rectangles before the gradient/palette
+  // filters can overflow their fixed-size buffers.
+  if ((int)pfburh->r.x + (int)pfburh->r.w > (int)m_si.framebufferWidth ||
+      (int)pfburh->r.y + (int)pfburh->r.h > (int)m_si.framebufferHeight) {
+      vnclog.Print(0, _T("Tight encoding: invalid rectangle %dx%d at (%d,%d), framebuffer %dx%d\n"),
+                   pfburh->r.w, pfburh->r.h, pfburh->r.x, pfburh->r.y,
+                   m_si.framebufferWidth, m_si.framebufferHeight);
+      throw WarningException(L"Invalid Tight rectangle received from server.");
   }
 
   CARD8 comp_ctl;
@@ -72,6 +84,11 @@ void ClientConnection::ReadTightRect(rfbFramebufferUpdateRectHeader *pfburh, boo
   if (comp_ctl >= rfbTightMaxSubencoding) {
     vnclog.Print(0, _T("Tight encoding: bad subencoding value received.\n"));
     return;
+  }
+
+  if (pfburh->r.w > sizeof(m_tightPrevRow) / (3 * sizeof(CARD16))) {
+      vnclog.Print(0, _T("Tight encoding: rectangle width %d exceeds filter limit\n"), pfburh->r.w);
+      throw WarningException(L"Invalid Tight rectangle received from server.");
   }
 
   /*
@@ -461,14 +478,12 @@ void ClientConnection::FilterPalette (int numRows)
 // JPEG decompression code.
 //
 
-static bool jpegError;
+
 //
 // A "Source manager" for the JPEG library.
 //
 
-static struct jpeg_source_mgr jpegSrcManager;
-static JOCTET *jpegBufferPtr;
-static size_t jpegBufferLen;
+
 
 static void JpegInitSource(j_decompress_ptr cinfo);
 static boolean JpegFillInputBuffer(j_decompress_ptr cinfo);
@@ -478,31 +493,19 @@ static void JpegTermSource(j_decompress_ptr cinfo);
 static void
 JpegInitSource(j_decompress_ptr cinfo)
 {
-	jpegError = false;
+	ViewerJpeg::initSource(cinfo);
 }
 
 static boolean
 JpegFillInputBuffer(j_decompress_ptr cinfo)
 {
-	jpegError = true;
-	jpegSrcManager.bytes_in_buffer = jpegBufferLen;
-	jpegSrcManager.next_input_byte = (JOCTET *)jpegBufferPtr;
-
-	return TRUE;
+	return ViewerJpeg::fillInputBuffer(cinfo);
 }
 
 static void
 JpegSkipInputData(j_decompress_ptr cinfo, long num_bytes)
 {
-	if (num_bytes < 0 || (size_t)num_bytes > jpegSrcManager.bytes_in_buffer) {
-		jpegError = true;
-		jpegSrcManager.bytes_in_buffer = jpegBufferLen;
-		jpegSrcManager.next_input_byte = (JOCTET *)jpegBufferPtr;
-	}
-	else {
-		jpegSrcManager.next_input_byte += (size_t)num_bytes;
-		jpegSrcManager.bytes_in_buffer -= (size_t)num_bytes;
-	}
+	ViewerJpeg::skipInputData(cinfo, num_bytes);
 }
 
 static void
@@ -540,8 +543,15 @@ void JpegErrorHeader(j_common_ptr cinfo) {
 }
 void ClientConnection::DecompressJpegRect(int x, int y, int w, int h)
 {
-  struct jpeg_decompress_struct cinfo;
+  struct jpeg_decompress_struct cinfo = {};
+  auto destroy = [](jpeg_decompress_struct* p) { if (p->mem) jpeg_destroy_decompress(p); };
+  std::unique_ptr<jpeg_decompress_struct, decltype(destroy)> cleanup(&cinfo, destroy);
   struct jpeg_error_mgr jerr;
+  jpeg_source_mgr sourceManager = {};
+  bool jpegError = false;
+  JOCTET* jpegBufferPtr = NULL;
+  size_t jpegBufferLen = 0;
+  cinfo.client_data = &jpegError;
 
   int compressedLen = (int)ReadCompactLen();
   if (compressedLen <= 0) {
@@ -563,21 +573,20 @@ void ClientConnection::DecompressJpegRect(int x, int y, int w, int h)
       jpegBufferPtr = (JOCTET*)m_netbuf;
       jpegBufferLen = (size_t)compressedLen;
 
-      m_jpegSrcManager.init_source = JpegInitSource;
-      m_jpegSrcManager.fill_input_buffer = JpegFillInputBuffer;
-      m_jpegSrcManager.skip_input_data = JpegSkipInputData;
-      m_jpegSrcManager.resync_to_restart = jpeg_resync_to_restart;
-      m_jpegSrcManager.term_source = JpegTermSource;
-      m_jpegSrcManager.next_input_byte = jpegBufferPtr;
-      m_jpegSrcManager.bytes_in_buffer = jpegBufferLen;
+      sourceManager.init_source = JpegInitSource;
+      sourceManager.fill_input_buffer = JpegFillInputBuffer;
+      sourceManager.skip_input_data = JpegSkipInputData;
+      sourceManager.resync_to_restart = jpeg_resync_to_restart;
+      sourceManager.term_source = JpegTermSource;
+      sourceManager.next_input_byte = jpegBufferPtr;
+      sourceManager.bytes_in_buffer = jpegBufferLen;
 
-      cinfo.src = &m_jpegSrcManager;
+      cinfo.src = &sourceManager;
 
       jpeg_read_header(&cinfo, TRUE);
   }
   catch (QuietException& e) {
       e.Report();
-      jpeg_destroy_decompress(&cinfo);
       return;
   }
 
@@ -587,7 +596,11 @@ void ClientConnection::DecompressJpegRect(int x, int y, int w, int h)
   if ((int)cinfo.output_width != w || (int)cinfo.output_height != h ||
       cinfo.output_components != 3) {
     vnclog.Print(0, _T("Tight Encoding: Wrong JPEG data received.\n"));
-    jpeg_destroy_decompress(&cinfo);
+    return;
+  }
+
+  if (w < 1 || h < 1 || w > 65535) {
+    vnclog.Print(0, _T("Tight JPEG: invalid rectangle dimensions %dx%d\n"), w, h);
     return;
   }
 
@@ -595,8 +608,7 @@ void ClientConnection::DecompressJpegRect(int x, int y, int w, int h)
 
   // Two scanlines: for 24bit and COLORREF samples
   // adzm 2010-08 - Increase zlib buffer size (from TightVNC)
-  const int maxRowWidth = 8192;
-  CheckZlibBufferSize(2*maxRowWidth*4);
+  CheckZlibBufferSize(2 * w * 4);
 
   JSAMPROW rowPointer[1];
   rowPointer[0] = (JSAMPROW)m_zlibbuf;
@@ -607,17 +619,16 @@ void ClientConnection::DecompressJpegRect(int x, int y, int w, int h)
     if (jpegError) {
       break;
     }
-    pixelPtr = (COLORREF *)&m_zlibbuf[maxRowWidth*4];
+    pixelPtr = (COLORREF *)&m_zlibbuf[w * 4];
     for (int dx = 0; dx < w; dx++) {
       *pixelPtr++ = COLOR_FROM_PIXEL24_ADDRESS(&m_zlibbuf[dx*3]);
     }
-    SETPIXELS_NOCONV(&m_zlibbuf[maxRowWidth*4], x, y + dy, w, 1);
+    SETPIXELS_NOCONV(&m_zlibbuf[w * 4], x, y + dy, w, 1);
   }
 
   if (!jpegError)
     jpeg_finish_decompress(&cinfo);
 
-  jpeg_destroy_decompress(&cinfo);
 }
 
 

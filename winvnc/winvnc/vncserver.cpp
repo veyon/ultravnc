@@ -78,6 +78,9 @@ char* vncServer::generateCode() {
 	PIP_ADAPTER_INFO AdapterInfo{};
 	DWORD dwBufLen = sizeof(IP_ADAPTER_INFO);
 	char* mac_addr = (char*)malloc(18);
+	if (mac_addr == NULL)
+		return NULL;
+	mac_addr[0] = '\0';
 
 	AdapterInfo = (IP_ADAPTER_INFO*)malloc(sizeof(IP_ADAPTER_INFO));
 	if (AdapterInfo == NULL) {
@@ -133,6 +136,7 @@ vncServer::vncServer()
 	m_socketConn = NULL;
 #ifdef HTTP_SUPPORT
 	m_httpConn = NULL;
+	m_httpsConn = NULL;
 	m_enableHttpConn = false;
 #endif
 
@@ -165,7 +169,7 @@ vncServer::vncServer()
 	m_fIdReconnect = false;
 	m_AutoReconnectPort = 0;
 	strcpy_s(m_szAutoReconnectAdr, "");
-	strcpy_s(m_szAutoReconnectId, "");
+	memset(m_szAutoReconnectId, 0, sizeof(m_szAutoReconnectId));
 	m_impersonationtoken = NULL; //byteboon
 	OS_Shutdown = false;
 	startTime = GetTickCount();
@@ -182,10 +186,15 @@ vncServer::vncServer()
 	HookWanted = FALSE;
 	DriverWantedSet = FALSE;
 	sethook = false;
+#ifdef DSM_SUPPORT
+	m_pendingDSMPlugin = FALSE;
+#endif
 #ifdef _CLOUD
 	char* generatedcode = generateCode();
-	strcpy_s(code, generatedcode);
-	free(generatedcode);
+	if (generatedcode != NULL) {
+		strcpy_s(code, generatedcode);
+		free(generatedcode);
+	}
 #endif
 
 }
@@ -212,6 +221,11 @@ vncServer::ShutdownServer()
 	if (m_httpConn != NULL) {
 		delete m_httpConn;
 		m_httpConn = NULL;
+	}
+
+	if (m_httpsConn != NULL) {
+		delete m_httpsConn;
+		m_httpsConn = NULL;
 	}
 #endif
 
@@ -527,8 +541,13 @@ vncServer::Authenticated(vncClientId clientid)
 		wchar_t szInfo[256] = { 0 };
 
 		_snwprintf_s(szInfo, 255, L"%s %s %s", ScSelect::Balloon2A, ScSelect::Balloon2B, ScSelect::Balloon2C);
-		if (settings->getNotification() && strlen(client->infoMsg) > 0)
-			_snwprintf_s(szInfo, 255, L"%s", client->infoMsg);
+		if (settings->getNotification() && strlen(client->infoMsg) > 0) {
+			// client->infoMsg may be UTF-8 (new Unicode path) or CP_ACP (legacy viewer)
+			wchar_t infoMsgW[256] = { 0 };
+			UINT cp = client->infoMsgIsUtf8 ? CP_UTF8 : CP_ACP;
+			MultiByteToWideChar(cp, 0, client->infoMsg, -1, infoMsgW, _countof(infoMsgW));
+			_snwprintf_s(szInfo, 255, L"%s", infoMsgW);
+		}
 		_snwprintf_s(szTitle, 255, L"%s", ScSelect::Balloon2Title);
 		vncMenu::NotifyBalloon(szInfo, szTitle);
 #else
@@ -555,7 +574,9 @@ vncServer::Authenticated(vncClientId clientid)
 					_snwprintf_s(szTitle, 63, L"Connection from: %hs", client->GetClientNameName());
 					szTitle[62] = '\0';
 				}
-				_snwprintf_s(szInfo, 255, L"%hs", client->infoMsg);
+				// client->infoMsg may be UTF-8 (new Unicode path) or CP_ACP (legacy viewer)
+				UINT cp = client->infoMsgIsUtf8 ? CP_UTF8 : CP_ACP;
+				MultiByteToWideChar(cp, 0, client->infoMsg, -1, szInfo, _countof(szInfo));
 				vncMenu::NotifyBalloon(szInfo, szTitle);
 			}
 			else if (settings->getNotificationSelection() == 0) {
@@ -846,13 +867,13 @@ bool vncServer::IsEncoderSet()
 	return false;
 }
 
-bool vncServer::IsThereFileTransBusy()
+bool vncServer::IsThereFileTransBusy(bool includeSession)
 {
 #ifdef FILETRANSFER_SUPPORT
 	vncClientList::iterator i;
 	omni_mutex_lock l(m_clientsLock, 26);
 	for (i = m_authClients.begin(); i != m_authClients.end(); i++) {
-		if (GetClient(*i)->IsFileTransBusy()) {
+		if (GetClient(*i)->IsFileTransBusy(includeSession)) {
 			return true;
 		}
 	}
@@ -1055,6 +1076,14 @@ vncServer::RemoveClient(vncClientId clientid)
 		m_desktop = NULL;
 		vnclog.Print(LL_STATE, VNCLOG("desktop deleted\n"));
 	}
+#ifdef DSM_SUPPORT
+	// If encryption was enabled while clients were connected, apply it now
+	if (m_authClients.empty() && m_pendingDSMPlugin) {
+		vnclog.Print(LL_INTINFO, VNCLOG("Applying pending DSM plugin activation\n"));
+		SetDSMPlugin(false);
+	}
+#endif
+
 	// Notify anyone interested of the change
 	DoNotify(WM_SRV_CLIENT_DISCONNECT, 0, 0);
 	vnclog.Print(LL_INTINFO, VNCLOG("RemoveClient() done\n"));
@@ -1121,7 +1150,10 @@ void
 vncServer::UpdateClipTextEx(HWND hwndOwner, vncClient* excludeClient)
 {
 	ClipboardData clipboardData;
-	if (clipboardData.Load(hwndOwner)) {
+	ClipboardData extendedData;
+	bool loaded = clipboardData.Load(hwndOwner);
+	bool extendedLoaded = extendedData.Load(hwndOwner, true);
+	if (loaded || extendedLoaded) {
 		vncClientList::iterator i;
 		omni_mutex_lock l(m_clientsLock, 48);
 		// Post this update to all the connected clients
@@ -1129,7 +1161,12 @@ vncServer::UpdateClipTextEx(HWND hwndOwner, vncClient* excludeClient)
 			// Post the update
 			vncClient* client = GetClient(*i);
 			if (client != excludeClient) {
-				client->UpdateClipTextEx(clipboardData);
+				if (client->SupportsExtendedClipboard()) {
+					if (extendedLoaded)
+						client->UpdateClipTextEx(extendedData);
+				} else if (loaded) {
+					client->UpdateClipTextEx(clipboardData);
+				}
 			}
 		}
 	}
@@ -1186,9 +1223,17 @@ vncServer::UpdateLocalClipText(LPSTR text)
 void
 vncServer::UpdateLocalClipTextEx(ExtendedClipboardDataMessage& extendedClipboardDataMessage, vncClient* sourceClient)
 {
-	omni_mutex_lock l(m_desktopLock, 53);
-	if (m_desktop != NULL)
-		m_desktop->SetClipTextEx(extendedClipboardDataMessage);
+	ClipboardData data;
+	bool restored;
+	{
+		omni_mutex_lock l(m_desktopLock, 53);
+		restored = m_desktop != NULL && m_desktop->SetClipTextEx(extendedClipboardDataMessage, data);
+	}
+	if (restored) {
+		if (sourceClient)
+			sourceClient->AcceptClipboardData(data);
+		UpdateClipTextEx(NULL, sourceClient);
+	}
 }
 #endif
 
@@ -1393,12 +1438,33 @@ vncServer::EnableHTTPConnect(BOOL enable)
 				}
 			}
 		}
+		// Start TLS HTTPS listener if enabled
+		if (settings->getEnableTLS() && m_httpsConn == NULL)
+		{
+			m_httpsConn = new vncHTTPConnect;
+			if (m_httpsConn != NULL) {
+				if (!m_httpsConn->InitTLS(this, (UINT)settings->getTLSPort(),
+										  settings->getTLSCertThumbprint())) {
+					delete m_httpsConn;
+					m_httpsConn = NULL;
+					vnclog.Print(LL_CONNERR, VNCLOG("Failed to start HTTPS listener on port %d\n"),
+								(int)settings->getTLSPort());
+				} else {
+					vnclog.Print(LL_CLIENTS, VNCLOG("HTTPS listener started on port %d\n"),
+								(int)settings->getTLSPort());
+				}
+			}
+		}
 	}
 	else {
 		if (m_httpConn != NULL) {
 			// Close the socket
 			delete m_httpConn;
 			m_httpConn = NULL;
+		}
+		if (m_httpsConn != NULL) {
+			delete m_httpsConn;
+			m_httpsConn = NULL;
 		}
 	}
 
@@ -1785,10 +1851,14 @@ vncServer::SetNewSWSize(long w, long h, BOOL desktop)
 {
 	vncClientList::iterator i;
 	omni_mutex_lock l(m_clientsLock, 62);
-	// Post this screen size update to all the connected clients
+	// Post this screen size update to the connected clients that support it
 	for (i = m_authClients.begin(); i != m_authClients.end(); i++) {
-		// Post the update
-		if (!GetClient(*i)->SetNewSWSize(w, h, desktop)) {
+		vncClient* client = GetClient(*i);
+		if (!client->SupportsNewFBSize()) {
+			vnclog.Print(LL_INTINFO, VNCLOG("Client does not support desktop resize, skipping\n"));
+			continue;
+		}
+		if (!client->SetNewSWSize(w, h, desktop)) {
 			vnclog.Print(LL_INTINFO, VNCLOG("Unable to set new desktop size\n"));
 			KillClient(*i);
 		}
@@ -1835,15 +1905,22 @@ vncServer::SetScreenOffset(int x, int y, bool single_display)
 #ifdef DSM_SUPPORT
 //
 // Load if necessary and initialize the current DSMPlugin
-// This can only be done if NO client is connected (for the moment)
+// If clients are connected, the activation is queued and applied when
+// the last client disconnects, so a server restart is not required.
 //
 BOOL vncServer::SetDSMPlugin(BOOL bForceReload)
 {
 	//vnclog.Print(LL_INTINFO, VNCLOG("$$$$$$$$$$ SetDSMPlugin - Entry \n"));
-	if (AuthClientCount() > 0) 
+	if (AuthClientCount() > 0) {
+		// Encryption can only be activated when no clients are connected.
+		// Queue the change so it is applied automatically when they disconnect.
+		m_pendingDSMPlugin = settings->getUseDSMPlugin();
 		return FALSE;
-	if (!settings->getUseDSMPlugin()) 
+	}
+	if (!settings->getUseDSMPlugin()) {
+		m_pendingDSMPlugin = FALSE;
 		return FALSE;
+	}
 	if (m_pDSMPlugin->IsLoaded()) {
 		//vnclog.Print(LL_INTINFO, VNCLOG("$$$$$$$$$$ SetDSMPlugin - Is Loaded \n"));
 
@@ -1887,6 +1964,7 @@ BOOL vncServer::SetDSMPlugin(BOOL bForceReload)
 		if (m_pDSMPlugin->SetPluginParams(NULL, szParams, settings->getDSMPluginConfig(), NULL)) {
 			m_pDSMPlugin->SetEnabled(true); // The plugin is ready to be used
 			vnclog.Print(LL_INTINFO, VNCLOG("DSMPlugin Params OK\n"));
+			m_pendingDSMPlugin = FALSE;
 			return TRUE;
 		}
 		else {
@@ -1898,6 +1976,7 @@ BOOL vncServer::SetDSMPlugin(BOOL bForceReload)
 		m_pDSMPlugin->SetEnabled(false);
 		vnclog.Print(LL_INTINFO, VNCLOG("Unable to init DSMPlugin\n"));
 	}
+	m_pendingDSMPlugin = FALSE;
 	return TRUE;
 }
 #endif
@@ -1967,6 +2046,17 @@ vncServer::All_clients_initialalized() {
 			return false;
 	}
 	return true;
+}
+
+BOOL
+vncServer::AnyClientSupportsResize() {
+	vncClientList::iterator i;
+	omni_mutex_lock l(m_clientsLock, 69);
+	for (i = m_authClients.begin(); i != m_authClients.end(); i++) {
+		if (GetClient(*i)->SupportsNewFBSize())
+			return TRUE;
+	}
+	return FALSE;
 }
 
 void
@@ -2065,14 +2155,14 @@ void vncServer::actualRetryThread()
 					retrysock->SetTimeout(0);
 					// adzm 2009-07-05 - repeater IDs
 					// Add the new client to this server
-					AddClient(retrysock, !settings->getAuthRequired(), TRUE, 0, NULL, m_szAutoReconnectId, m_szAutoReconnectAdr, m_AutoReconnectPort, true);
+					AddClient(retrysock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, m_szAutoReconnectId, m_szAutoReconnectAdr, m_AutoReconnectPort, true);
 					vnclog.Print(LL_INTINFO, VNCLOG("leaving reconnectThread....\n"));
 					return;
 				}
 				else {
 					// Add the new client to this server
 					// adzm 2009-08-02
-					AddClient(retrysock, !settings->getAuthRequired(), TRUE, 0, NULL, NULL, m_szAutoReconnectAdr, m_AutoReconnectPort, true);
+					AddClient(retrysock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, NULL, m_szAutoReconnectAdr, m_AutoReconnectPort, true);
 					vnclog.Print(LL_INTINFO, VNCLOG("leaving reconnectThread....\n"));
 					return;
 				}

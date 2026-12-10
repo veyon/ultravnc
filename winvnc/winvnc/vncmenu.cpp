@@ -378,8 +378,16 @@ vncMenu::AddTrayIcon()
 		// as the main program window
 		// sf@2007 - Do not display Properties pages when running in Application0 mode
 		if (!settings->RunningFromExternalService()) {
-			m_properties.ShowDialog();
-			PostQuitMessage(0);
+			if (processHelper::GetExplorerLogonPid() == 0) {
+				// No explorer shell available (for example WinPE). Keep server running headless.
+				vnclog.Print(LL_INTINFO, VNCLOG("Tray icon unavailable and no shell detected; running headless\n"));
+			}
+			else {
+				m_properties.ShowDialog();
+				// On normal desktop sessions, keep existing behavior: close when dialog closes.
+				fShutdownOrdered = TRUE;
+				PostQuitMessage(0);
+			}
 		}
 	}
 	else {
@@ -1572,12 +1580,12 @@ LRESULT CALLBACK vncMenu::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, LPARAM lP
 								// adzm 2009-07-05 - repeater IDs
 								// Add the new client to this server
 								// adzm 2009-08-02
-								_this->m_server->AddClient(tmpsock, TRUE, TRUE, 0, NULL, szId, szAdrName, nport, true);
+								_this->m_server->AddClient(tmpsock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, szId, szAdrName, nport, true);
 							}
 							else {
 								// Add the new client to this server
 								// adzm 2009-08-02
-								_this->m_server->AddClient(tmpsock, TRUE, TRUE, 0, NULL, NULL, szAdrName, nport, true);
+								_this->m_server->AddClient(tmpsock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, NULL, szAdrName, nport, true);
 							}
 						}
 						else {
@@ -1711,12 +1719,12 @@ LRESULT CALLBACK vncMenu::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, LPARAM lP
 								// adzm 2009-07-05 - repeater IDs
 								// Add the new client to this server
 								// adzm 2009-08-02
-								_this->m_server->AddClient(tmpsock, TRUE, TRUE, 0, NULL, szId, szAdrName, nport, true);
+								_this->m_server->AddClient(tmpsock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, szId, szAdrName, nport, true);
 							}
 							else {
 								// Add the new client to this server
 								// adzm 2009-08-02
-								_this->m_server->AddClient(tmpsock, TRUE, TRUE, 0, NULL, NULL, szAdrName, nport, true);
+								_this->m_server->AddClient(tmpsock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, NULL, szAdrName, nport, true);
 							}
 						}
 						else {
@@ -1920,12 +1928,12 @@ LRESULT CALLBACK vncMenu::WndProc(HWND hwnd, UINT iMsg, WPARAM wParam, LPARAM lP
 								// adzm 2009-07-05 - repeater IDs
 								// Add the new client to this server
 								// adzm 2009-08-02
-								_this->m_server->AddClient(tmpsock, TRUE, TRUE, 0, NULL, szId, szAdrName, nport, true);
+								_this->m_server->AddClient(tmpsock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, szId, szAdrName, nport, true);
 							}
 							else {
 								// Add the new client to this server
 								// adzm 2009-08-02
-								_this->m_server->AddClient(tmpsock, TRUE, TRUE, 0, NULL, NULL, szAdrName, nport, true);
+								_this->m_server->AddClient(tmpsock, !settings->getReverseAuthRequired(), TRUE, 0, NULL, NULL, szAdrName, nport, true);
 							}
 						}
 						else {

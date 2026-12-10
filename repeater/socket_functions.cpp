@@ -109,13 +109,11 @@ WriteExact(int sock, char *buf, int len)
 int ReadExact(int sock, char *buf, int len)
 {
     int n;
-	Sleep(500);
     while (len > 0) {
 	n = recv(sock, buf, len, 0);
 	if (n > 0) {
 	    buf += n;
 	    len -= n;
-		if (len!=0) return -1;
         } else {
             return n;
 	}
@@ -205,7 +203,8 @@ DWORD WINAPI do_repeater_wait(LPVOID lpParam)
 			sprintf_s(pv,rfbProtocolKeepAlive,rfbProtocolMajorVersion,rfbProtocolMinorVersion);
  			if (WriteExact(remote, pv, sz_rfbProtocolVersionMsg) < 0) goto error;
 			recvbytes=recvbytes-12;
-			rbuf_len=rbuf_len-12;
+			// rbuf_len must not be decremented here — keepalive was sent, not received
+			if (rbuf_len < 0) rbuf_len = 0;
 		}
 	    /* some error */
 	    //debug( "select() 0 \n");
@@ -240,8 +239,13 @@ DWORD WINAPI do_repeater_wait(LPVOID lpParam)
 			if ( 1 < f_debug )		
 				report_bytes( "<<<", rbuf, rbuf_len);
 			rbuf_len += len;
-			if (server) 
+			if (server)
 				{
+					// While waiting, the server re-sends its 12-byte protocol
+					// version after each keepalive. Drop the duplicate so the
+					// viewer gets exactly one version string.
+					if (sendkepalive && rbuf_len - len >= 12)
+						rbuf_len -= len;
 					if (len!=12) sendkepalive=false;
 					Servers[nummer].timestamp=GetTickCount();
 					Servers[nummer].size_buffer=rbuf_len;
@@ -316,7 +320,11 @@ DWORD WINAPI do_repeater(LPVOID lpParam)
     int f_remote;				/* read remote input more? */
     /** other variables **/
     int nfds, len;
-    fd_set *ifds, *ofds;
+	/* Windows fd_set is a count plus an array of SOCKET handles, not a
+	   bitmap: FD_ALLOC's (nfds+7)/8 sizing under-allocates and FD_SET
+	   overflows it.  Stack fd_sets are correctly sized and need no free. */
+    fd_set ifds_s, ofds_s;
+    fd_set *ifds = &ifds_s, *ofds = &ofds_s;
     struct timeval *tmo;
 //    struct timeval win32_tmo;
 	
@@ -396,8 +404,6 @@ DWORD WINAPI do_repeater(LPVOID lpParam)
 	
     /* repeater between stdin/out and socket  */
     nfds = ((local_in<remote)? remote: local_in) +1;
-    ifds = FD_ALLOC(nfds);
-    ofds = FD_ALLOC(nfds);
     f_local = 1;				/* yes, read from local */
     f_remote = 1;				/* yes, read from remote */
 	DWORD start=0;

@@ -12,5 +12,11 @@
     "libsodium",
     "minizip-ng"
   ],
-  "builtin-baseline": "2f8d9f7d3f041e70643c18954cee799459e7eb75"
+  "overrides": [
+    {
+      "name": "pkgconf",
+      "version": "2.5.1"
+    }
+  ],
+  "builtin-baseline": "8f363bdc11359ede4bc51e5eb32a2617538049c8"
 }

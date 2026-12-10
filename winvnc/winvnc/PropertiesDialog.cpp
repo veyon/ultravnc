@@ -431,10 +431,10 @@ bool PropertiesDialog::DlgInitDialog(HWND hwnd)
 	vnclog.SetMode(settings->getDebugMode());
 	vnclog.SetFile();
 	if (GetDlgItem(hwnd, IDC_CHANGEPASSWORD)) {
-		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORD), (strlen(settings->getPasswd()) == 0) ? "SET" : "CHANGE");
+		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORD), (!settings->isPasswdSet()) ? "SET" : "CHANGE");
 	}
 	if (GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO)) {
-		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO), (strlen(settings->getPasswdViewOnly()) == 0) ? "SET" : "CHANGE");
+		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO), (!settings->isPasswdViewOnlySet()) ? "SET" : "CHANGE");
 	}
 
 	else
@@ -480,6 +480,18 @@ bool PropertiesDialog::DlgInitDialog(HWND hwnd)
 
 	if (GetDlgItem(hwnd, IDC_CONNECT_HTTP))
 		SendMessage(GetDlgItem(hwnd, IDC_CONNECT_HTTP), BM_SETCHECK, settings->getHTTPConnect(), 0);
+
+	if (GetDlgItem(hwnd, IDC_TLS)) {
+		BOOL bTLS = settings->getEnableTLS();
+		SendMessage(GetDlgItem(hwnd, IDC_TLS), BM_SETCHECK, bTLS, 0);
+		if (GetDlgItem(hwnd, IDC_PORTHTTP))
+			ShowWindow(GetDlgItem(hwnd, IDC_PORTHTTP), bTLS ? SW_HIDE : SW_SHOW);
+		if (GetDlgItem(hwnd, IDC_PORTHTTPS)) {
+			ShowWindow(GetDlgItem(hwnd, IDC_PORTHTTPS), bTLS ? SW_SHOW : SW_HIDE);
+			if (bTLS)
+				SetDlgItemInt(hwnd, IDC_PORTHTTPS, settings->getTLSPort(), FALSE);
+		}
+	}
 
 	if (GetDlgItem(hwnd, IDC_FILETRANSFER))
 		SendMessage(GetDlgItem(hwnd, IDC_FILETRANSFER), BM_SETCHECK, settings->getEnableFileTransfer(), 0);
@@ -1010,10 +1022,16 @@ BOOL PropertiesDialog::Init(vncServer* server)
 	if (strlen(plain) == 0)
 		if (!settings->getAllowProperties() || !settings->IsRunninAsAdministrator()) {
 			if (settings->getAuthRequired()) {
+				if (settings->RunningFromExternalService()) {
+					vnclog.Print(LL_INTERR, VNCLOG("%s\n"), sz_ID_NO_PASSWD_NO_OVERRIDE_ERR);
+					return TRUE;
+				}
 				MessageBoxSecure(NULL, sz_ID_NO_PASSWD_NO_OVERRIDE_ERR,
 					sz_ID_WINVNC_ERROR,
 					MB_OK | MB_ICONSTOP);
+				fShutdownOrdered = true;
 				PostQuitMessage(0);
+				return FALSE;
 			}
 		}
 		else {
@@ -1101,8 +1119,12 @@ void PropertiesDialog::ShowImpersonateDialog()
 int PropertiesDialog::ShowDialog(bool standalone)
 {
 	this->standalone = standalone;
-	return DialogBoxParam(hInstResDLL, DIALOG_MAKEINTRESOURCE(IDD_PROPERTIESDIALOG),
+	int result = DialogBoxParam(hInstResDLL, DIALOG_MAKEINTRESOURCE(IDD_PROPERTIESDIALOG),
 		NULL, (DLGPROC)PropertiesDlgProc, (LONG_PTR)this);
+	// Apply settings to the running server so DSM plugin changes take effect
+	// immediately without requiring a restart.
+	UpdateServer();
+	return result;
 };
 
 
@@ -1147,6 +1169,8 @@ void PropertiesDialog::UpdateServer()
 	// DSM Plugin prefs
 	if (settings->getUseDSMPlugin())
 		m_server->SetDSMPlugin(false);
+	else
+		m_server->SetDSMPlugin(false); // clears any pending activation
 
 	// adzm - 2010-07 - Disable more effects or font smoothing
 	m_server->EnableHTTPConnect(settings->getHTTPConnect());
@@ -1319,18 +1343,14 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 
 	case IDC_START_SERVICE:
 	{
-		char command[MAX_PATH + 32]; // 29 January 2008 jdp
-		_snprintf_s(command, sizeof command, "net start \"%s\"", UltraVNCService::service_name);
-		WinExec(command, SW_HIDE);
+		serviceHelpers::Real_start_service();
 		Sleep(3000);
 		setServiceStatusText(hwnd);
 	}
 		break;
 	case IDC_STOP_SERVICE:
 	{
-		char command[MAX_PATH + 32]; // 29 January 2008 jdp
-		_snprintf_s(command, sizeof command, "net stop \"%s\"", UltraVNCService::service_name);
-		WinExec(command, SW_HIDE);
+		serviceHelpers::Real_stop_service();
 		Sleep(3000);
 		setServiceStatusText(hwnd);
 	}
@@ -1372,6 +1392,19 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 			(SendDlgItemMessage(hwnd, IDC_CONNECT_HTTP,
 				BM_GETCHECK, 0, 0) == BST_CHECKED));
 		break;
+
+	case IDC_TLS:
+	{
+		BOOL bTLS = (SendDlgItemMessage(hwnd, IDC_TLS, BM_GETCHECK, 0, 0) == BST_CHECKED);
+		if (GetDlgItem(hwnd, IDC_PORTHTTP))
+			ShowWindow(GetDlgItem(hwnd, IDC_PORTHTTP), bTLS ? SW_HIDE : SW_SHOW);
+		if (GetDlgItem(hwnd, IDC_PORTHTTPS)) {
+			ShowWindow(GetDlgItem(hwnd, IDC_PORTHTTPS), bTLS ? SW_SHOW : SW_HIDE);
+			if (bTLS)
+				SetDlgItemInt(hwnd, IDC_PORTHTTPS, settings->getTLSPort(), FALSE);
+		}
+	}
+	break;
 
 	case IDC_CONNECT_SOCK:
 		// TightVNC 1.2.7 method
@@ -1529,7 +1562,7 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 			return true;
 		isRunningPw = true;
 		DlgChangePassword* dlgChangePassword = new DlgChangePassword();
-		if (dlgChangePassword->ShowDlg(NULL, (strlen(settings->getPasswd()) == 0) 
+		if (dlgChangePassword->ShowDlg(NULL, (!settings->isPasswdSet()) 
 			? "UltraVNC Server - Set Password"
 			: "UltraVNC Server - Change Password", 8)) {
 			char password[1024];
@@ -1546,7 +1579,7 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 		}
 		delete dlgChangePassword;
 		isRunningPw = false;
-		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORD), (strlen(settings->getPasswd()) == 0) ? "SET" : "CHANGE");
+		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORD), (!settings->isPasswdSet()) ? "SET" : "CHANGE");
 		return true;
 	}
 	case IDC_CHANGEPASSWORDVO:
@@ -1556,7 +1589,7 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 			return true;
 		isRunningPwVo = true;
 		DlgChangePassword* dlgChangePassword = new DlgChangePassword();
-		if (dlgChangePassword->ShowDlg(NULL, (strlen(settings->getPasswd()) == 0) 
+		if (dlgChangePassword->ShowDlg(NULL, (!settings->isPasswdSet()) 
 					? "UltraVNC Server - Set View-only Password"
 					: "UltraVNC Server - Change View-only Password", 8)) {
 			char password[1024];
@@ -1572,7 +1605,7 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 			}
 		}
 		delete dlgChangePassword;
-		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO), (strlen(settings->getPasswdViewOnly()) == 0) ? "SET" : "CHANGE");
+		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO), (!settings->isPasswdViewOnlySet()) ? "SET" : "CHANGE");
 		isRunningPwVo = false;
 		return true;
 	}
@@ -1605,14 +1638,14 @@ bool PropertiesDialog::onCommand( int command, HWND hwnd, int subcommand)
 	{
 		settings->setPasswd("");
 		settings->savePassword();
-		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORD), (strlen(settings->getPasswd()) == 0) ? "SET" : "CHANGE");
+		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORD), (!settings->isPasswdSet()) ? "SET" : "CHANGE");
 		return true;
 	}
 	case IDC_CLEARPASSWORDVO:
 	{
 		settings->setPasswdViewOnly("");
 		settings->saveViewOnlyPassword();
-		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO), (strlen(settings->getPasswdViewOnly()) == 0) ? "SET" : "CHANGE");
+		SetWindowText(GetDlgItem(hwnd, IDC_CHANGEPASSWORDVO), (!settings->isPasswdViewOnlySet()) ? "SET" : "CHANGE");
 		return true;
 	}
 	case IDC_PLUGIN_BUTTON:
@@ -1944,6 +1977,17 @@ void PropertiesDialog::onTabsAPPLY(HWND hwnd)
 		if (m_server)
 			m_server->EnableHTTPConnect(SendMessage(hConnectHTTP, BM_GETCHECK, 0, 0) == BST_CHECKED);
 		settings->setHTTPConnect(SendMessage(hConnectHTTP, BM_GETCHECK, 0, 0) == BST_CHECKED);
+	}
+
+	if (GetDlgItem(hwnd, IDC_TLS)) {
+		BOOL bTLS = (SendDlgItemMessage(hwnd, IDC_TLS, BM_GETCHECK, 0, 0) == BST_CHECKED);
+		settings->setEnableTLS(bTLS);
+		if (bTLS && GetDlgItem(hwnd, IDC_PORTHTTPS)) {
+			BOOL ok{};
+			UINT tlsPort = GetDlgItemInt(hwnd, IDC_PORTHTTPS, &ok, FALSE);
+			if (ok)
+				settings->setTLSPort(tlsPort);
+		}
 	}
 
 	if (GetDlgItem(hwnd, IDC_DISABLE_INPUTS)) {

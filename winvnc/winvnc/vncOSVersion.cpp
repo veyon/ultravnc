@@ -109,6 +109,7 @@ VNC_OSVersion::~VNC_OSVersion()
 {
 	ResetAero();
 	UnloadDM();
+	vnc_OSVersion = nullptr;
 }
 
 void
@@ -169,7 +170,7 @@ bool
 VNC_OSVersion::LoadDM(VOID) 
  { 
          if (DMdll) return TRUE;   
-         DMdll = LoadLibraryA("dwmapi.dll"); 
+         DMdll = LoadLibraryExA("dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); 
          if (!DMdll) return FALSE;   
          pfnDwmIsCompositionEnabled = (P_DwmIsCompositionEnabled)GetProcAddress(DMdll, "DwmIsCompositionEnabled");  
 		 pfnDwmEnableComposition = (P_DwmEnableComposition)GetProcAddress(DMdll, "DwmEnableComposition");
@@ -199,6 +200,8 @@ VNC_OSVersion::DisableAero(VOID)
 void
 VNC_OSVersion::ResetAero(VOID) 
  { 
+		 // Do not call through a stale pointer (e.g. after UnloadDM or use-after-free)
+		 if (!DMdll || !pfnDwmEnableComposition) return;
          if (pfnDwmEnableComposition && AeroWasEnabled) pfnDwmEnableComposition(AeroWasEnabled);
 		 BOOL pfnDwmEnableCompositiond = FALSE;
 	     if (pfnDwmIsCompositionEnabled==NULL) OS_AERO_ON=false;

@@ -165,6 +165,8 @@ public:
 #ifdef EXTENDED_CLIPBOARD_SUPPORT
 	// adzm - 2010-07 - Extended clipboard
 	virtual void UpdateClipTextEx(ClipboardData& clipboardData, CARD32 overrideFlags = 0);
+	bool SupportsExtendedClipboard() const { return m_clipboard.settings.m_bSupportsEx; }
+	void AcceptClipboardData(const ClipboardData& data);
 #endif
 	virtual void UpdatePalette(bool lock);
 	virtual void UpdateLocalFormat(bool lock);
@@ -248,6 +250,7 @@ public:
 	virtual void EnableProtocol_no_mutex();
 	// resize desktop
 	virtual BOOL SetNewSWSize(long w,long h,BOOL desktop);
+	virtual BOOL SupportsNewFBSize() { return m_use_NewSWSize; }
 	virtual void SetBufferOffset(int x,int y);
 	virtual void SetScreenOffset(int x,int y, bool single_display);
 	virtual void InitialUpdate(bool value);
@@ -269,7 +272,7 @@ public:
 	virtual bool IsUltra2Encoding() {return m_encodemgr.IsUltra2Encoding();};
 	virtual bool IsEncoderSet() { return m_encodemgr.IsEncoderSet(); };
 #ifdef FILETRANSFER_SUPPORT
-	virtual bool IsFileTransBusy(){return (m_fFileUploadRunning||m_fFileDownloadRunning || m_fFileSessionOpen);};
+	virtual bool IsFileTransBusy(bool includeSession = true){return (m_fFileUploadRunning||m_fFileDownloadRunning || m_fCompressionRunning.load() || (includeSession && m_fFileSessionOpen));};
 #endif
 	void SetProtocolVersion(rfbProtocolVersionMsg *protocolMsg);
 	void SetOutgoing(bool outgoing) {m_outgoing = outgoing;};
@@ -375,9 +378,11 @@ public:
 	int filetransferrequestPart2(int nDirZipRet);
 	char m_szSrcFileName[MAX_PATH * 4]; // Path + timestring
 	HANDLE ThreadHandleCompressFolder;
+	std::atomic<bool> m_fCompressionRunning{false};
 	// sf@2002 
 	// Update routines
 	char infoMsg[255] = { 0 };
+	bool infoMsgIsUtf8 = false;
 protected:
 	DesktopUsersToken* desktopUsersToken;
 	BOOL SendUpdate(rfb::SimpleUpdateTracker &update);
@@ -508,6 +513,7 @@ protected:
 	bool			m_ForceCursorShape;
 	bool			m_unicode;
 	bool			m_supportsUnicodeTextChat;
+	bool			m_supportsHighResolutionWheel;
 	bool			m_supportsChatFileTransfer;
 	int				m_capability;
 	vncClientId		m_id;
@@ -710,7 +716,8 @@ public:
 #endif
 #ifdef AUTH_MS_LOGON_SUPPORT
 	BOOL AuthMsLogon(std::string& auth_message);
-	BOOL AuthMsLogonIII(std::string& auth_message);  // X25519 + AES-256-GCM
+	BOOL AuthMsLogonIII(std::string& auth_message);  // X25519 key exchange, DES-CBC credentials
+	BOOL AuthMsLogonIV(std::string& auth_message);   // X25519 + XChaCha20-Poly1305 AEAD credentials
 	BOOL AuthMsLogonReject(std::string& auth_message);  // Reject old viewers with upgrade message
 #endif
 	BOOL AuthVnc(std::string& auth_message);

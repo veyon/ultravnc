@@ -17,6 +17,7 @@
 #include "stdhdrs.h"
 #include "vncviewer.h"
 #include "ClientConnection.h"
+#include "Exception.h"
 
 
 void ClientConnection::ReadCacheRect(rfbFramebufferUpdateRectHeader *pfburh)
@@ -41,6 +42,7 @@ void ClientConnection::SaveArea(RECT &r)
 	int y = r.top;
 	int w = r.right - r.left;
 	int h = r.bottom - r.top;
+	if (!Check_Rectangle_borders(x, y, w, h)) return;
 
 	omni_mutex_lock l(m_bitmapdcMutex);
 	if (m_DIBbitsCache && m_DIBbits) 
@@ -53,7 +55,7 @@ void ClientConnection::RestoreArea(RECT &r)
 	int y = r.top;
 	int w = r.right - r.left;
 	int h = r.bottom - r.top;
-
+	if (!Check_Rectangle_borders(x, y, w, h)) return;
 
 	omni_mutex_lock l(m_bitmapdcMutex);
 
@@ -103,10 +105,8 @@ void ClientConnection::ReadCacheZip(rfbFramebufferUpdateRectHeader *pfburh,HRGN 
 						  (unsigned char*)m_netbuf,	// Src
 						  numCompBytes	// Src len
 						 );							    
-	if (nRet != 0)
-	{
-		return;		
-	}
+	if (nRet != 0 || numRawBytes < nNbCacheRects * sz_rfbRectangle)
+		throw ErrorException(L"Invalid compressed cache rectangle list.");
 
 	// Read all the cache rects
 	rfbRectangle theRect;

@@ -30,6 +30,11 @@
 
 // Includes
 #include "stdhdrs.h"
+
+#ifndef MOUSEEVENTF_HWHEEL
+#define MOUSEEVENTF_HWHEEL 0x01000
+#endif
+
 #include <omnithread.h>
 #include <string>
 #include <sstream>
@@ -48,6 +53,7 @@
 #include "vncmenu.h"
 
 #include "rfb/dh.h"
+#include "rfb/HighResolutionWheel.h"
 #include "vncauth.h"
 
 #ifdef AUTH_MS_LOGON_SUPPORT
@@ -72,6 +78,7 @@
 #include <iterator>
 #include <shlobj.h>
 #include <userenv.h>
+#include <wtsapi32.h>
 #include "vncOSVersion.h"
 #include "common/win32_helpers.h"
 #include "uvncUiAccess.h"
@@ -97,6 +104,43 @@ extern bool PreConnect;
 int PreConnectID = 0;
 
 #ifdef FILETRANSFER_SUPPORT
+static bool CheckFTDesktop(HDESK* inputDesktop, bool validateUser)
+{
+	HANDLE threadToken = NULL;
+	if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, TRUE, &threadToken) &&
+		(GetLastError() != ERROR_NO_TOKEN || validateUser))
+		return false;
+	if (threadToken && !RevertToSelf()) {
+		CloseHandle(threadToken);
+		return false;
+	}
+
+	bool ok = true;
+	if (validateUser) {
+		DWORD processSession = 0, tokenSession = 0, size = 0;
+		HANDLE userToken = NULL;
+		TOKEN_STATISTICS original{}, current{};
+		ok = ProcessIdToSessionId(GetCurrentProcessId(), &processSession) &&
+			GetTokenInformation(threadToken, TokenSessionId, &tokenSession, sizeof(tokenSession), &size) &&
+			tokenSession == processSession && WTSQueryUserToken(processSession, &userToken);
+		if (ok)
+			ok = GetTokenInformation(threadToken, TokenStatistics, &original, sizeof(original), &size) &&
+				GetTokenInformation(userToken, TokenStatistics, &current, sizeof(current), &size) &&
+				original.AuthenticationId.LowPart == current.AuthenticationId.LowPart &&
+				original.AuthenticationId.HighPart == current.AuthenticationId.HighPart;
+		if (userToken)
+			CloseHandle(userToken);
+	}
+	if (ok && inputDesktop && desktopSelector::InputDesktopSelected() == 0)
+		ok = desktopSelector::SelectDesktop(NULL, inputDesktop) != FALSE;
+	if (threadToken) {
+		if (!SetThreadToken(NULL, threadToken))
+			ok = false;
+		CloseHandle(threadToken);
+	}
+	return ok;
+}
+
 // take a full path & file name, split it, prepend prefix to filename, then merge it back
 static std::string make_temp_filename(const char* szFullPath)
 {
@@ -121,6 +165,99 @@ std::string get_real_filename(std::string name)
 		name.erase(pos, sz_rfbPartialFilePrefix);
 
 	return name;
+}
+
+// Returns true if the supplied peer address is a loopback address.
+// Used to decide whether the opt-in AllowLoopbackWithoutDSM / AllowLoopbackWithoutAuth
+// shortcuts may be applied. Only the addresses actually returned by VSocket::GetPeerName
+// for IPv4/IPv6 loopback are recognised here.
+static bool IsLoopbackAddress(const char* addr)
+{
+	if (addr == NULL)
+		return false;
+	if (_stricmp(addr, "127.0.0.1") == 0)
+		return true;
+	if (_stricmp(addr, "::1") == 0)
+		return true;
+	// IPv4-mapped IPv6 loopback, e.g. when an IPv6-mode socket accepts an IPv4 peer.
+	if (_stricmp(addr, "::ffff:127.0.0.1") == 0)
+		return true;
+	return false;
+}
+
+// Canonicalize a file-transfer destination path and pin it to the configured root.
+// Returns true if the path is acceptable; on success outCanonical holds the canonical UTF-8 path.
+static bool ValidateFileTransferPath(const char* szPath, const char* szUtf8Root, std::string& outCanonical, UINT cp = CP_UTF8)
+{
+	outCanonical.clear();
+
+	WCHAR szPathW[MAX_PATH * 4];
+	int nPath = MultiByteToWideChar(cp, 0, szPath, -1, szPathW, _countof(szPathW));
+	if (nPath <= 0)
+		return false;
+
+	WCHAR szCanonW[MAX_PATH * 4];
+	DWORD dwLen = GetFullPathNameW(szPathW, _countof(szCanonW), szCanonW, NULL);
+	if (dwLen == 0 || dwLen >= _countof(szCanonW))
+		return false;
+
+	// Only accept absolute paths: X:\... or \\server\share
+	bool fAbsolute = (szCanonW[0] != L'\0' && szCanonW[1] == L':' && szCanonW[2] == L'\\') ||
+					 (szCanonW[0] == L'\\' && szCanonW[1] == L'\\');
+	if (!fAbsolute)
+		return false;
+
+	// Reject any .. component remaining after canonicalization
+	const WCHAR* p = szCanonW;
+	while (*p)
+	{
+		while (*p == L'\\')
+			++p;
+		const WCHAR* seg = p;
+		while (*p && *p != L'\\')
+			++p;
+		size_t segLen = p - seg;
+		if (segLen == 2 && seg[0] == L'.' && seg[1] == L'.')
+			return false;
+		if (*p)
+			++p;
+	}
+
+	// If a root is configured, the path must be inside it
+	if (szUtf8Root && szUtf8Root[0] != '\0')
+	{
+		WCHAR szRootW[MAX_PATH * 4];
+		int nRoot = MultiByteToWideChar(CP_ACP, 0, szUtf8Root, -1, szRootW, _countof(szRootW));
+		if (nRoot <= 0)
+			return false;
+
+		WCHAR szRootCanonW[MAX_PATH * 4];
+		DWORD dwRootLen = GetFullPathNameW(szRootW, _countof(szRootCanonW), szRootCanonW, NULL);
+		if (dwRootLen == 0 || dwRootLen >= _countof(szRootCanonW))
+			return false;
+
+		size_t rootLen = wcslen(szRootCanonW);
+		if (rootLen == 0)
+			return false;
+		if (szRootCanonW[rootLen - 1] != L'\\')
+		{
+			if (rootLen + 1 >= _countof(szRootCanonW))
+				return false;
+			wcscat_s(szRootCanonW, L"\\");
+		}
+
+		size_t rootPrefix = wcslen(szRootCanonW);
+		if (wcslen(szCanonW) < rootPrefix || _wcsnicmp(szCanonW, szRootCanonW, rootPrefix) != 0)
+			return false;
+	}
+
+	char szCanonA[MAX_PATH * 4];
+	int nBytes = WideCharToMultiByte(CP_UTF8, 0, szCanonW, -1, szCanonA, sizeof(szCanonA), NULL, NULL);
+	if (nBytes <= 0)
+		return false;
+
+	outCanonical = szCanonA;
+	return true;
 }
 
 // #include "rfb.h"
@@ -947,7 +1084,7 @@ vncClientThread::FilterClients_Ask_Permission()
 					verified = vncServer::aqrAccept;
 			}
 			else {
-				vncAcceptDialog* acceptDlg = new vncAcceptDialog(settings->getQueryTimeout(), m_server->QueryAccept() == 1, m_socket->GetPeerName(true), m_client->infoMsg, settings->getNotification());
+				vncAcceptDialog* acceptDlg = new vncAcceptDialog(settings->getQueryTimeout(), m_server->QueryAccept() == 1, m_socket->GetPeerName(true), m_client->infoMsg, settings->getNotification(), m_client->infoMsgIsUtf8);
 				if (acceptDlg == NULL) {
 					if (m_server->QueryAccept() == 1)
 						verified = vncServer::aqrAccept;
@@ -1051,7 +1188,7 @@ vncClientThread::CheckLoopBack()
 			if (remotename != NULL)
 				free(remotename);
 
-			if (!ok)
+			if (!ok && !m_socket->IsForwarded())
 			{
 				m_client->m_IsLoopback = true;
 			}
@@ -1146,6 +1283,18 @@ vncClientThread::InitAuthenticate()
 	if (!CheckEmptyPasswd()) return FALSE;
 	if (!CheckLoopBack()) return FALSE;
 
+	// Refuse new connections before authentication when the server is full.
+	// At this point SendConnFailed still produces a valid protocol message
+	// (zero security types for RFB >= 3.8, rfbConnFailed for older viewers),
+	// so the viewer displays the reason instead of misparsing the next
+	// handshake bytes as a ServerInit message.
+	if (m_server->getNumberViewers() > settings->getMaxViewers() - 1
+		&& settings->getMaxViewerSetting() == 0)
+	{
+		SendConnFailed("Max viewers reached");
+		return FALSE;
+	}
+
 	//adzm 2010-09 - Do the actual authentication
 	if (m_minor >= 7) {
 		std::vector<CARD8> current_auth;
@@ -1171,23 +1320,18 @@ vncClientThread::InitAuthenticate()
 #endif
 	}
 
-	if (m_server->getNumberViewers() > settings->getMaxViewers() - 1)
+	if (m_server->getNumberViewers() > settings->getMaxViewers() - 1
+		&& settings->getMaxViewerSetting() != 0)
 	{
-		if (settings->getMaxViewerSetting() == 0) {
-			SendConnFailed("Max viewers reached");
-			return FALSE;
-		}
-		else {
-			m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
-			m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
-			m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
-			m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
-			m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
-			m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
+		m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
+		m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
+		m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
+		m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
+		m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
+		m_server->AddAuthHostsBlacklist(m_client->GetClientNameAddress());
 
-			m_server->GetClient(m_server->getOldestViewer())->Kill();
-			m_client->forceBlacklist = true;
-		}
+		m_server->GetClient(m_server->getOldestViewer())->Kill();
+		m_client->forceBlacklist = true;
 	}
 
 	// Read the client's initialisation message
@@ -1210,11 +1354,17 @@ vncClientThread::InitAuthenticate()
 			infoMsgW[msg.textLength / sizeof(wchar_t)] = L'\0';
 			// Convert to UTF-8 for storage in m_client->infoMsg
 			WideCharToMultiByte(CP_UTF8, 0, infoMsgW, -1, m_client->infoMsg, 255, NULL, NULL);
+			m_client->infoMsgIsUtf8 = true;
 		} else {
 			// Legacy: client sends UTF-8 (or CP_ACP for very old clients)
 			if (!m_socket->ReadExact(m_client->infoMsg, msg.textLength))
 				return FALSE;
 			m_client->infoMsg[msg.textLength] = '\0';
+			// Auto-detect UTF-8 vs. CP_ACP so the new server displays both correctly.
+			if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, m_client->infoMsg, -1, NULL, 0) > 0)
+				m_client->infoMsgIsUtf8 = true;
+			else
+				m_client->infoMsgIsUtf8 = false;
 		}
 	}
 
@@ -1341,13 +1491,12 @@ BOOL vncClientThread::AuthenticateClient(std::vector<CARD8>& current_auth, bool 
 #ifdef AUTH_MS_LOGON_SUPPORT
 		if (!m_auth && m_ms_logon)
 		{
-			// Always advertise both: new viewers pick III, old viewers pick II
-			// When RequireMSLogonIII is set, we accept II but send error message
+			// Advertise only MS-Logon IV and III. MS-Logon II (31-bit DH with a
+			// time-seeded rand()) is retired: old viewers that still select it
+			// are handled by the reject path below so they get a proper
+			// upgrade message instead of a silent disconnect.
+			auth_types.push_back(rfbUltraVNC_MsLogonIVAuth);
 			auth_types.push_back(rfbUltraVNC_MsLogonIIIAuth);
-			auth_types.push_back(rfbUltraVNC_MsLogonIIAuth);
-			if (settings->getRequireMSLogonIII()) {
-				vnclog.Print(LL_LOGSCREEN, "Server: Enforcing MS-Logon III (advertising II for proper error message)\n");
-			}
 		}
 		else
 #endif
@@ -1389,14 +1538,17 @@ BOOL vncClientThread::AuthenticateClient(std::vector<CARD8>& current_auth, bool 
 		return FALSE;
 
 	// obviously needs to be one that we suggested in the first place
-	// BUT: if RequireMSLogonIII is set and viewer sends MS-Logon II (0x71), accept it
-	// so we can send a proper error message instead of just closing the connection
+	// BUT: MS-Logon II (0x71) is no longer advertised. If an old viewer still
+	// selects it, accept the selection so we can send a proper error message
+	// instead of just closing the connection.
+	vnclog.Print(LL_INTINFO, "Client selected auth type: %d\n", (int)auth_accepted);
+
 	bool auth_type_valid = std::find(auth_types.begin(), auth_types.end(), auth_accepted) != auth_types.end();
 #ifdef AUTH_MS_LOGON_SUPPORT
-	bool is_mslogonii_fallback = (settings->getRequireMSLogonIII() && m_ms_logon && auth_accepted == rfbUltraVNC_MsLogonIIAuth);
+	bool is_mslogonii_fallback = (m_ms_logon && auth_accepted == rfbUltraVNC_MsLogonIIAuth);
 #else
 	bool is_mslogonii_fallback = false;
-#endif	
+#endif
 	if (!auth_type_valid && !is_mslogonii_fallback) {
 		return FALSE;
 	}
@@ -1430,6 +1582,13 @@ BOOL vncClientThread::AuthenticateClient(std::vector<CARD8>& current_auth, bool 
 		break;
 #endif
 #ifdef AUTH_MS_LOGON_SUPPORT
+	case rfbUltraVNC_MsLogonIVAuth:
+		auth_success = AuthMsLogonIV(auth_message);
+		vnclog.Print(LL_LOGSCREEN, "MsLogonIV success = %d", auth_success);
+		if (auth_success) {
+			auth_is_mslogon = TRUE;
+		}
+		break;
 	case rfbUltraVNC_MsLogonIIIAuth:
 		auth_success = AuthMsLogonIII(auth_message);
 		vnclog.Print(LL_LOGSCREEN, "MsLogonIII success = %d", auth_success);
@@ -1439,17 +1598,16 @@ BOOL vncClientThread::AuthenticateClient(std::vector<CARD8>& current_auth, bool 
 		break;
 	case rfbUltraVNC_MsLogonIIAuth:
 		if (is_mslogonii_fallback) {
-			// Old viewer tried MS-Logon II but server requires MS-Logon III
-			// Do normal MS-Logon II handshake but reject with upgrade message
+			// Old viewer tried MS-Logon II, which is retired (broken 31-bit
+			// DH). Do the handshake so the protocol stays in sync, then
+			// reject with an upgrade message.
 			auth_success = AuthMsLogonReject(auth_message);
-			vnclog.Print(LL_LOGSCREEN, "MsLogonII rejected (fallback for old viewer) = %d", auth_success);
+			vnclog.Print(LL_LOGSCREEN, "MsLogonII rejected (legacy auth retired) = %d", auth_success);
 			break;
 		}
-		auth_success = AuthMsLogon(auth_message);
-		vnclog.Print(LL_LOGSCREEN, "MsLogonII success = %d", auth_success);
-		if (auth_success) {
-			auth_is_mslogon = TRUE;
-		}
+		// MS-Logon II selected without MS-Logon enabled: reject.
+		auth_success = FALSE;
+		auth_message = "MS-Logon II is not supported by this server. Please upgrade your viewer.";
 		break;
 #endif
 	case rfbVncAuth:
@@ -1503,6 +1661,11 @@ BOOL vncClientThread::AuthenticateClient(std::vector<CARD8>& current_auth, bool 
 			// MS-Logon III successful - auth complete
 			auth_result = rfbVncAuthOK;
 			vnclog.Print(LL_LOGSCREEN, "MS-Logon III auth completed successfully\n");
+		}
+		else if (auth_accepted == rfbUltraVNC_MsLogonIVAuth) {
+			// MS-Logon IV successful - auth complete
+			auth_result = rfbVncAuthOK;
+			vnclog.Print(LL_LOGSCREEN, "MS-Logon IV auth completed successfully\n");
 		}
 		else if ((settings->getScPrompt() || settings->getScExit()) && !bSCPromptActive) {
 			auth_result = rfbVncAuthContinue;
@@ -1656,10 +1819,12 @@ BOOL vncClientThread::AuthenticateLegacyClient(bool isconnected)
 #endif
 #ifdef AUTH_MS_LOGON_SUPPORT
 	case rfbLegacy_MsLogon:
-		auth_success = AuthMsLogon(auth_message);
-		if (auth_success) {
-			auth_is_mslogon = TRUE;
-		}
+		// Legacy viewers can only do MS-Logon II, whose 31-bit DH is broken.
+		// Complete the handshake so the protocol stays in sync, then reject
+		// with an upgrade message. (The SecureVNCPlugin path above still runs
+		// AuthMsLogon inside the plugin's encrypted channel, where the weak
+		// DH exchange is not exposed.)
+		auth_success = AuthMsLogonReject(auth_message);
 		break;
 #endif
 	case rfbVncAuth:
@@ -1805,16 +1970,21 @@ BOOL vncClientThread::AuthSecureVNCPlugin(std::string& auth_message)
 			}
 			if (bPassphrase == false)
 			{
-				if (strlen(plain) == 0 || memcmp(plain, pResponseData, strlen(plain))) 
+				size_t plainLen = strlen(plain);
+				if (plainLen == 0 || wResponseLength < plainLen || sodium_memcmp(plain, pResponseData, plainLen) != 0) 
 						auth_ok = false;
-				if (auth_ok == false && strlen(plainViewOnly) > 0 && !memcmp(plainViewOnly, pResponseData, strlen(plainViewOnly))) {
+				size_t voLen = strlen(plainViewOnly);
+				if (auth_ok == false && voLen > 0 && wResponseLength >= voLen && sodium_memcmp(plainViewOnly, pResponseData, voLen) == 0) {
 					m_client->EnableKeyboard(false); //PGM
 					m_client->EnablePointer(false); //PGM
 					m_client->EnableGii(false);
 					auth_ok = true;
 				}
 			}
-			else if (memcmp(ConfigHelpervar.m_szPassphrase, pResponseData, strlen(ConfigHelpervar.m_szPassphrase))) auth_ok = false;
+			else {
+				size_t ppLen = strlen(ConfigHelpervar.m_szPassphrase);
+				if (wResponseLength < ppLen || sodium_memcmp(ConfigHelpervar.m_szPassphrase, pResponseData, ppLen) != 0) auth_ok = false;
+			}
 			delete[] pResponseData;
 		}
 		nSequenceNumber++;
@@ -1953,8 +2123,9 @@ vncClientThread::AuthMsLogon(std::string& auth_message)
 	}
 }
 
-// MS-Logon III: X25519 + AES-256-GCM (replaces weak 31-bit DH from MS-Logon II)
-// This provides 128-bit security vs ~31-bit in the legacy implementation (FINDING-002)
+// MS-Logon III: X25519 key exchange, but credentials are still DES-CBC
+// (vncDecryptBytes) under the first 8 bytes of the derived key.
+// Prefer MS-Logon IV (XChaCha20-Poly1305 AEAD) when the viewer supports it.
 BOOL
 vncClientThread::AuthMsLogonIII(std::string& auth_message)
 {
@@ -1989,7 +2160,7 @@ vncClientThread::AuthMsLogonIII(std::string& auth_message)
 		return FALSE;
 	}
 	
-	// Derive AES-256 key from shared secret
+	// Derive key material from shared secret (only first 8 bytes are used for DES)
 	unsigned char aes_key[32];
 	crypto_hash_sha256(aes_key, shared_secret, sizeof(shared_secret));
 	
@@ -2004,14 +2175,13 @@ vncClientThread::AuthMsLogonIII(std::string& auth_message)
 	// Restore timeout
 	m_socket->SetTimeout(30000);
 	
-	// Decrypt using first 8 bytes of derived key (compatibility with existing encryption)
+	// Decrypt with DES-CBC (legacy wire format; key truncated to 8 bytes).
+	// MS-Logon IV replaces this with XChaCha20-Poly1305 AEAD.
 	unsigned char key[8];
 	memcpy(key, aes_key, 8);
 	vncDecryptBytes((unsigned char*)user, sizeof(user), key); user[255] = '\0';
 	vncDecryptBytes((unsigned char*)passwd, sizeof(passwd), key); passwd[63] = '\0';
-	
-	vnclog.Print(LL_INTINFO, "MS-Logon III: user=%s\n", user);
-	
+
 	// Verify credentials
 	int result = CheckUserGroupPasswordUni(user, passwd, m_client->GetClientNameAddress());
 	vnclog.Print(LL_INTINFO, "CheckUserGroupPasswordUni result=%i\n", result);
@@ -2026,6 +2196,107 @@ vncClientThread::AuthMsLogonIII(std::string& auth_message)
 	sodium_memzero(aes_key, sizeof(aes_key));
 	sodium_memzero(key, sizeof(key));
 	
+	if (result) {
+		m_client->m_client_domain_username = _strdup(user);
+		return TRUE;
+	}
+	else {
+		return FALSE;
+	}
+}
+
+// MS-Logon IV: X25519 key exchange + XChaCha20-Poly1305 AEAD on credentials.
+// Wire format: server_pk(32) -> client_pk(32) -> user_ct(256+16) -> passwd_ct(64+16).
+// Key and per-message nonces are derived from the shared secret (same derivation
+// as the viewer), so nothing extra travels on the wire beyond ciphertexts + tags.
+BOOL
+vncClientThread::AuthMsLogonIV(std::string& auth_message)
+{
+	// X25519 key exchange
+	unsigned char server_pk[crypto_scalarmult_BYTES];
+	unsigned char server_sk[crypto_scalarmult_BYTES];
+	unsigned char client_pk[crypto_scalarmult_BYTES];
+	unsigned char shared_secret[crypto_scalarmult_BYTES];
+
+	char user[256], passwd[64];
+
+	// Generate X25519 keypair
+	if (crypto_box_keypair(server_pk, server_sk) != 0) {
+		vnclog.Print(LL_LOGSCREEN, "Failed to generate X25519 keypair\n");
+		return FALSE;
+	}
+
+	// Send server public key
+	if (!m_socket->SendExactQueue((char*)server_pk, sizeof(server_pk))) return FALSE;
+	if (!m_socket->ClearQueue()) return FALSE;
+
+	// Give the user time to type credentials
+	m_socket->SetTimeout(120000);
+	m_client->authAttempted = true;
+
+	// Read client public key
+	if (!m_socket->ReadExact((char*)client_pk, sizeof(client_pk))) return FALSE;
+
+	// Compute shared secret
+	if (crypto_scalarmult(shared_secret, server_sk, client_pk) != 0) {
+		vnclog.Print(LL_LOGSCREEN, "X25519 key exchange failed\n");
+		return FALSE;
+	}
+
+	// Derive AEAD key and per-message nonces from the shared secret
+	unsigned char enc_key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
+	unsigned char nonce_user[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
+	unsigned char nonce_pass[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
+	crypto_generichash(enc_key, sizeof(enc_key),
+		(const unsigned char*)"uvnc-mslogon4-key", 17, shared_secret, sizeof(shared_secret));
+	crypto_generichash(nonce_user, sizeof(nonce_user),
+		(const unsigned char*)"uvnc-mslogon4-user", 18, shared_secret, sizeof(shared_secret));
+	crypto_generichash(nonce_pass, sizeof(nonce_pass),
+		(const unsigned char*)"uvnc-mslogon4-passwd", 20, shared_secret, sizeof(shared_secret));
+
+	// Zero out secrets
+	sodium_memzero(shared_secret, sizeof(shared_secret));
+	sodium_memzero(server_sk, sizeof(server_sk));
+
+	// Read encrypted credentials (plaintext size + 16-byte Poly1305 tag)
+	unsigned char user_ct[256 + crypto_aead_xchacha20poly1305_ietf_ABYTES];
+	unsigned char passwd_ct[64 + crypto_aead_xchacha20poly1305_ietf_ABYTES];
+	if (!m_socket->ReadExact((char*)user_ct, sizeof(user_ct))) return FALSE;
+	if (!m_socket->ReadExact((char*)passwd_ct, sizeof(passwd_ct))) return FALSE;
+
+	// Restore timeout
+	m_socket->SetTimeout(30000);
+
+	// Decrypt and authenticate credentials
+	if (crypto_aead_xchacha20poly1305_ietf_decrypt((unsigned char*)user, NULL, NULL,
+		user_ct, sizeof(user_ct), NULL, 0, nonce_user, enc_key) != 0) {
+		vnclog.Print(LL_LOGSCREEN, "MS-Logon IV: credential authentication failed (user)\n");
+		sodium_memzero(enc_key, sizeof(enc_key));
+		return FALSE;
+	}
+	if (crypto_aead_xchacha20poly1305_ietf_decrypt((unsigned char*)passwd, NULL, NULL,
+		passwd_ct, sizeof(passwd_ct), NULL, 0, nonce_pass, enc_key) != 0) {
+		vnclog.Print(LL_LOGSCREEN, "MS-Logon IV: credential authentication failed (passwd)\n");
+		sodium_memzero(enc_key, sizeof(enc_key));
+		return FALSE;
+	}
+	user[255] = '\0';
+	passwd[63] = '\0';
+
+	// Verify credentials
+	int result = CheckUserGroupPasswordUni(user, passwd, m_client->GetClientNameAddress());
+	vnclog.Print(LL_INTINFO, "CheckUserGroupPasswordUni result=%i\n", result);
+
+	if (result == 2) { // ViewOnly?
+		m_client->EnableKeyboard(false);
+		m_client->EnablePointer(false);
+		m_client->EnableGii(false);
+	}
+
+	// Cleanup
+	sodium_memzero(enc_key, sizeof(enc_key));
+	sodium_memzero(passwd, sizeof(passwd));
+
 	if (result) {
 		m_client->m_client_domain_username = _strdup(user);
 		return TRUE;
@@ -2071,7 +2342,7 @@ vncClientThread::AuthMsLogonReject(std::string& auth_message)
 	int64ToBytes(dh.createEncryptionKey(bytesToInt64(resp)), (char*)key);
 
 	// Set error message for old viewer
-	auth_message = "This server requires MS-Logon III (secure authentication). "
+	auth_message = "This server requires MS-Logon III or newer (secure authentication). "
 		"Your viewer is too old and only supports the legacy MS-Logon II. "
 		"Please upgrade your UltraVNC viewer to version 1.8.2.3 or later.";
 	
@@ -2384,6 +2655,16 @@ bool vncClientThread::InitSocket()
 		return false;
 	}
 
+	// Detect loopback early so DSM/auth relaxation decisions can be applied before
+	// any protocol handshaking. The peer address comes from the OS, so it cannot be
+	// spoofed by a remote client. Always recompute (not just set-to-true): the same
+	// vncClient/socket pair can be reused across a repeater/auto-reconnect cycle
+	// (see TryReconnect(), which calls InitSocket() again on a new outbound socket),
+	// so a stale loopback flag from a previous connection must not leak forward.
+	// A WebSocket-bridged connection arrives from 127.0.0.1 but is never treated as loopback.
+	const char* peerAddr = m_socket->GetPeerName(false);
+	m_client->m_IsLoopback = (!m_socket->IsForwarded() && peerAddr != NULL && IsLoopbackAddress(peerAddr));
+
 	// LOCK INITIAL SETUP
 	// All clients have the m_protocol_ready flag set to FALSE initially, to prevent
 	// updates and suchlike interfering with the initial protocol negotiations.
@@ -2490,7 +2771,7 @@ vncClientThread::run(void* arg)
 #endif
 	InjectTouchInputUVNC = NULL;
 	InitializeTouchInjectionUVNC = NULL;
-	HINSTANCE user32 = LoadLibraryA("user32.dll");
+	HINSTANCE user32 = LoadLibraryExA("user32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (user32) {
 		InjectTouchInputUVNC = (PtrInjectTouchInput)(GetProcAddress(user32, "InjectTouchInput"));
 		InitializeTouchInjectionUVNC = (PtrInitializeTouchInjection)(GetProcAddress(user32, "InitializeTouchInjection"));
@@ -2725,16 +3006,24 @@ vncClientThread::run(void* arg)
 
 #ifdef FILETRANSFER_SUPPORT
 		// Ensure that we're running in the correct desktop
-		if (!m_client->IsFileTransBusy())
-#endif
-
+		if (!m_client->IsFileTransBusy(!settings->getFTUserImpersonation())) {
+			if (m_client->m_fFTUserImpersonatedOk &&
+				(!m_client->m_hPToken || !ImpersonateLoggedOnUser(m_client->m_hPToken)))
+				break;
 			// This desktop switch is responsible for the keyboard input
-			if (desktopSelector::InputDesktopSelected() == 0)
-			{
-				vnclog.Print(LL_CONNERR, VNCLOG("vncClientThread \n"));
-				if (!desktopSelector::SelectDesktop(NULL, &input_desktop))
-					break;
-			}
+			if (!CheckFTDesktop(&input_desktop,
+				m_client->m_fFileSessionOpen && settings->RunningFromExternalService()))
+				break;
+		}
+#else
+		// This desktop switch is responsible for the keyboard input
+		if (desktopSelector::InputDesktopSelected() == 0)
+		{
+			vnclog.Print(LL_CONNERR, VNCLOG("vncClientThread \n"));
+			if (!desktopSelector::SelectDesktop(NULL, &input_desktop))
+				break;
+		}
+#endif
 #ifndef ULTRAVNC_VEYON_SUPPORT
 		// added jeff
 		// 2 May 2008 jdp paquette@atnetsend.net moved so that we're on the right desktop  when we're a service
@@ -2823,6 +3112,15 @@ vncClientThread::run(void* arg)
 		{
 			m_client->NotifyPluginStreamingSupport();
 			need_notify_streaming_DSM = false;
+		}
+#endif
+#ifdef FILETRANSFER_SUPPORT
+		// Resume an ongoing file upload (server -> viewer) that yielded to incoming messages
+		if (m_client->m_fFileUploadRunning)
+		{
+			m_client->cl_connected = m_client->SendFileChunk();
+			if (!m_client->cl_connected)
+				break;
 		}
 #endif
 		// sf@2002 - v1.1.2
@@ -2939,6 +3237,8 @@ vncClientThread::run(void* arg)
 			{
 				int x;
 				BOOL encoding_set = FALSE;
+				bool highResolutionWheelRequested = false;
+				bool serverStateRequested = false;
 #ifdef _Gii
 				BOOL gii_set = FALSE;
 #endif
@@ -2991,6 +3291,11 @@ vncClientThread::run(void* arg)
 						continue;
 					}
 #endif
+
+					if (Swap32IfLE(encoding) == rfbEncodingHighResolutionWheel) {
+						highResolutionWheelRequested = true;
+						continue;
+					}
 
 #ifdef TEXT_CHAT_SUPPORT
 					if (Swap32IfLE(encoding) == rfbEncodingUnicodeTextChat) {
@@ -3085,6 +3390,7 @@ vncClientThread::run(void* arg)
 #ifdef SERVER_STATE_SUPPORT
 					// 21 March 2008 jdp - client wants server state updates
 					if (Swap32IfLE(encoding) == rfbEncodingServerState) {
+						serverStateRequested = true;
 						m_client->m_wants_ServerStateUpdates = true;
 						settings->EnableServerStateUpdates(true);
 						vnclog.Print(LL_INTINFO, VNCLOG("ServerState protocol extension enabled\n"));
@@ -3197,6 +3503,14 @@ vncClientThread::run(void* arg)
 					}
 				}
 
+#ifdef SERVER_STATE_SUPPORT
+				// Acknowledge only after reading the entire list, regardless of order.
+				if (m_client->cl_connected && highResolutionWheelRequested && serverStateRequested) {
+					m_client->m_supportsHighResolutionWheel = true;
+					m_client->SendServerStateUpdate(rfbHighResolutionWheelState, rfbServerState_Enabled);
+				}
+#endif
+
 				if (!m_client->m_use_PointerPos) {					
 					m_client->m_use_PointerPos = FALSE;
 					if (!m_client->m_ForceCursorShape) {
@@ -3285,6 +3599,11 @@ vncClientThread::run(void* arg)
 				/////////////////////////////////////////////////////////////////////////////////////////
 				/////////////////////////////////////////////////////////////////////////////////////////
 				/////////////////////////////////////////////////////////////////////////////////////////
+				if (rfbGIIValutorEvent.first == 0 || rfbGIIValutorEvent.first > 254) {
+					vnclog.Print(LL_INTERR, VNCLOG("GII: invalid touch point count %u\n"), rfbGIIValutorEvent.first);
+					m_client->cl_connected = FALSE;
+					break;
+				}
 #ifdef _USE_DLL
 				if (DLL_PInjectTouch)
 #endif
@@ -3378,7 +3697,7 @@ vncClientThread::run(void* arg)
 
 						TI[j].pointerflag = POINTER_FLAG_NONE;
 
-						if (TI[j].TouchId < nr_points)  // protect point_status array, else wronf value crash
+						if (point_status && TI[j].TouchId < nr_points)  // protect point_status array, else wrong value crash
 						{
 							if (ValuatorFlag & PF_flag)
 							{
@@ -3420,7 +3739,7 @@ vncClientThread::run(void* arg)
 					MyTouchINfo* ti_array = TI;
 					BOOL value = FALSE;
 					POINTER_TOUCH_INFO *contact = NULL;
-					if (rfbGIIValutorEvent.first < 0 || rfbGIIValutorEvent.first >254) goto mydllend;
+					if (rfbGIIValutorEvent.first > 254) goto mydllend;  // early check above guarantees this, kept as defense-in-depth
 					contact = new POINTER_TOUCH_INFO[rfbGIIValutorEvent.first];
 					if (contact == NULL)  goto mydllend;
 					memset(contact, 0, sizeof(POINTER_TOUCH_INFO) * rfbGIIValutorEvent.first);
@@ -3582,13 +3901,20 @@ vncClientThread::run(void* arg)
 								break;
 							}
 
+							if (rfbGIIClientDeviceCreation.numButtons == 0 ||
+								rfbGIIClientDeviceCreation.numButtons >= 254) {
+								vnclog.Print(LL_INTERR, VNCLOG("GII: invalid numButtons %u\n"), rfbGIIClientDeviceCreation.numButtons);
+								m_client->cl_connected = FALSE;
+								break;
+							}
 #ifdef _USE_DLL
 							if (DLL_InitializeTouchInjection) DLL_InitializeTouchInjection(rfbGIIClientDeviceCreation.numButtons);
 #else
 							InitializeTouchInjectionUVNC(rfbGIIClientDeviceCreation.numButtons, TOUCH_FEEDBACK_DEFAULT);
 #endif
+							if (point_status) { delete[] point_status; point_status = NULL; }
 							nr_points = rfbGIIClientDeviceCreation.numButtons;
-							if (nr_points > 0 && nr_points < 254) point_status = new bool[nr_points];
+							point_status = new bool[nr_points]();  // value-initialized to false
 						}
 					}
 				}
@@ -3671,10 +3997,34 @@ vncClientThread::run(void* arg)
 			m_client->TriggerUpdate();
 			break;
 
+		case rfbHighResolutionWheel:
 		case rfbPointerEvent:
-			// Read the rest of the message:
-			if (m_socket->ReadExact(((char*)&msg) + nTO, sz_rfbPointerEventMsg - nTO))
+		{
+			const bool preciseWheel = msg.type == rfbHighResolutionWheel;
+			const int size = preciseWheel ? sz_rfbHighResolutionWheelMsg : sz_rfbPointerEventMsg;
+			unsigned wheelAxis = rfbWheelVertical;
+			int wheelDelta = 0;
+			// Use the same DSM-aware type offset as the legacy pointer path.
+			if (m_socket->ReadExact(((char*)&msg) + nTO, size - nTO))
 			{
+				if (preciseWheel) {
+					unsigned x, y;
+					rfb::Rect bounds = m_client->m_encodemgr.m_buffer->GetViewerSize();
+					if (!m_client->m_supportsHighResolutionWheel ||
+						!DecodeHighResolutionWheel(msg.wheel, bounds.width(), bounds.height(),
+							wheelAxis, wheelDelta, x, y)) {
+						vnclog.Print(LL_CONNERR, VNCLOG("Invalid or unnegotiated high-resolution wheel message\n"));
+						m_client->cl_connected = FALSE;
+						break;
+					}
+					if (!wheelDelta) break;
+					// Reuse pointer permissions, collaboration, scaling and injection below.
+					// Wheel input does not change the state of any mouse button.
+					msg.pe.type = rfbPointerEvent;
+					msg.pe.buttonMask = m_client->m_ptrevent.buttonMask;
+					msg.pe.x = Swap16IfLE(x);
+					msg.pe.y = Swap16IfLE(y);
+				}
 				if (PreConnect) break;
 				if (m_client->m_pointerenabled)
 				{
@@ -3743,9 +4093,13 @@ vncClientThread::run(void* arg)
 						}
 					}
 
-					// Treat buttons 4 and 5 presses as mouse wheel events
+					// Preserve precise deltas; legacy wheel buttons represent full detents.
 					DWORD wheel_movement = 0;
-					if (m_client->m_encodemgr.IsMouseWheelTight())
+					if (preciseWheel) {
+						flags |= wheelAxis == rfbWheelVertical ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;
+						wheel_movement = (DWORD)wheelDelta;
+					}
+					else if (m_client->m_encodemgr.IsMouseWheelTight())
 					{
 						if ((msg.pe.buttonMask & rfbButton4Mask) != 0 &&
 							(m_client->m_ptrevent.buttonMask & rfbButton4Mask) == 0)
@@ -3759,6 +4113,18 @@ vncClientThread::run(void* arg)
 							flags |= MOUSEEVENTF_WHEEL;
 							wheel_movement = (DWORD)-120;
 						}
+						else if ((msg.pe.buttonMask & rfbButton6Mask) != 0 &&
+							(m_client->m_ptrevent.buttonMask & rfbButton6Mask) == 0)
+						{
+							flags |= MOUSEEVENTF_HWHEEL;
+							wheel_movement = (DWORD)-120;
+						}
+						else if ((msg.pe.buttonMask & rfbButton7Mask) != 0 &&
+							(m_client->m_ptrevent.buttonMask & rfbButton7Mask) == 0)
+						{
+							flags |= MOUSEEVENTF_HWHEEL;
+							wheel_movement = (DWORD)+120;
+						}
 					}
 					else
 					{
@@ -3769,6 +4135,15 @@ vncClientThread::run(void* arg)
 						}
 						if (msg.pe.buttonMask & rfbWheelDownMask) {
 							flags |= MOUSEEVENTF_WHEEL;
+							wheel_movement = -WHEEL_DELTA;
+						}
+						// UltraVNC horizontal wheel
+						if (msg.pe.buttonMask & rfbWheelRightMask) {
+							flags |= MOUSEEVENTF_HWHEEL;
+							wheel_movement = WHEEL_DELTA;
+						}
+						if (msg.pe.buttonMask & rfbWheelLeftMask) {
+							flags |= MOUSEEVENTF_HWHEEL;
 							wheel_movement = -WHEEL_DELTA;
 						}
 					}
@@ -3785,12 +4160,23 @@ vncClientThread::run(void* arg)
 						unsigned long x = ((msg.pe.x + (m_client->monitor_Offsetx)) * 65535) / (screenX - 1);
 						unsigned long y = ((msg.pe.y + (m_client->monitor_Offsety)) * 65535) / (screenY - 1);
 						// Do the pointer event
-						::mouse_event(flags, (DWORD)x, (DWORD)y, wheel_movement, m_server->SendExtraMouse() ? DWEXTRA_VNC_REMOTE : 0);
+						if (preciseWheel) {
+							INPUT evt{};
+							evt.type = INPUT_MOUSE;
+							evt.mi.dx = x;
+							evt.mi.dy = y;
+							evt.mi.dwFlags = flags;
+							evt.mi.mouseData = wheel_movement;
+							evt.mi.dwExtraInfo = m_server->SendExtraMouse() ? DWEXTRA_VNC_REMOTE : 0;
+							::SendInput(1, &evt, sizeof(evt));
+						}
+						else
+							::mouse_event(flags, (DWORD)x, (DWORD)y, wheel_movement, m_server->SendExtraMouse() ? DWEXTRA_VNC_REMOTE : 0);
 						//							vnclog.Print(LL_INTINFO, VNCLOG("########mouse_event :%i %i \n"),x,y);
 					}
 					else
 					{//second or spanned
-						if (m_client->Sendinput.isValid())
+						if (m_client->Sendinput.isValid() || preciseWheel)
 						{
 							INPUT evt{};
 							evt.type = INPUT_MOUSE;
@@ -3809,7 +4195,10 @@ vncClientThread::run(void* arg)
 							evt.mi.dwExtraInfo = m_server->SendExtraMouse() ? DWEXTRA_VNC_REMOTE : 0;
 							evt.mi.mouseData = wheel_movement;
 							evt.mi.time = 0;
-							(*m_client->Sendinput)(1, &evt, sizeof(evt));
+							if (m_client->Sendinput.isValid())
+								(*m_client->Sendinput)(1, &evt, sizeof(evt));
+							else
+								::SendInput(1, &evt, sizeof(evt));
 						}
 						else
 						{
@@ -3846,7 +4235,11 @@ vncClientThread::run(void* arg)
 					m_client->TriggerUpdate();
 				}
 			}
+			else if (preciseWheel) {
+				m_client->cl_connected = FALSE;
+			}
 			break;
+		}
 
 #ifdef CLIPBOARD_SUPPORT
 		case rfbClientCutText:
@@ -3856,12 +4249,18 @@ vncClientThread::run(void* arg)
 				// Allocate storage for the text
 				// adzm - 2010-07 - Extended clipboard
 				int length = Swap32IfLE(msg.cct.length);
+				// View-only clients may not write to the server clipboard.
+				// The message body is still read and discarded below so the
+				// protocol stays in sync.
+				const bool fViewOnly = (!m_client->m_keyboardenabled || !m_client->m_pointerenabled);
 				if (length > 104857600) // 100 MBytes max
 					break;
 				if (length < 0 && m_client->m_clipboard.settings.m_bSupportsEx) {
-					length = abs(length);
-					if (length > 104857600 || length < 0)
+					if (length < -ExtendedClipboardDataMessage::maxPayload || length > -sz_rfbExtendedClipboardData) {
+						m_client->cl_connected = FALSE;
 						break;
+					}
+					length = -length;
 					ExtendedClipboardDataMessage extendedClipboardDataMessage;
 
 					extendedClipboardDataMessage.EnsureBufferLength(length, false);
@@ -3871,6 +4270,10 @@ vncClientThread::run(void* arg)
 						break;
 					}
 
+					if (!extendedClipboardDataMessage.SetReceivedLength(length)) {
+						m_client->cl_connected = FALSE;
+						break;
+					}
 					DWORD action = extendedClipboardDataMessage.GetFlags() & clipActionMask;
 
 					// clipCaps may be combined with other actions
@@ -3880,10 +4283,16 @@ vncClientThread::run(void* arg)
 
 					switch (action) {
 					case clipCaps:
-						m_client->m_clipboard.settings.HandleCapsPacket(extendedClipboardDataMessage, true);
+						{
+							omni_mutex_lock l(m_client->GetUpdateLock(), 82);
+							m_client->m_clipboard.settings.HandleCapsPacket(extendedClipboardDataMessage);
+							m_client->m_clipboard.m_hasExtendedCRC = false;
+							m_client->m_clipboard.ResetTransferState();
+						}
 						break;
 					case clipProvide:
-						m_server->UpdateLocalClipTextEx(extendedClipboardDataMessage, m_client);
+						if (!fViewOnly)
+							m_server->UpdateLocalClipTextEx(extendedClipboardDataMessage, m_client);
 						break;
 					case clipRequest:
 					case clipPeek:
@@ -3891,12 +4300,31 @@ vncClientThread::run(void* arg)
 						ClipboardData clipboardData;
 
 						// only need an owner window when setting clipboard data -- by using NULL we can rely on fewer locks
-						if (clipboardData.Load(NULL)) {
+						if (!m_client->m_fFileSessionOpen && !m_server->IsThereFileTransBusy() && clipboardData.Load(NULL, true)) {
 							m_client->UpdateClipTextEx(clipboardData, extendedClipboardDataMessage.GetFlags());
 						}
 					}
 					break;
-					case clipNotify:	// irrelevant coming from viewer
+					case clipNotify:	// request formats permitted by local automatic-transfer policy
+						{
+							if (fViewOnly || m_client->m_fFileSessionOpen || m_server->IsThereFileTransBusy())
+								break;
+							omni_mutex_lock l(m_client->GetUpdateLock(), 82);
+							m_client->m_clipboard.m_notifiedRemoteFormats = extendedClipboardDataMessage.GetFlags() & clipFormatMask;
+							m_client->m_clipboard.m_requestedRemoteFormats = 0;
+							CARD32 formats = m_client->m_clipboard.RequestFormats(m_client->m_clipboard.m_notifiedRemoteFormats, false);
+							if (formats) {
+								ExtendedClipboardDataMessage request;
+								request.AddFlag(clipRequest | formats);
+								rfbServerCutTextMsg header = {};
+								header.type = rfbServerCutText;
+								header.length = Swap32IfLE(-request.GetDataLength());
+								if (!m_client->SendRFBMsgQueue(rfbServerCutText, (BYTE*)&header, sizeof(header)) ||
+									!m_socket->SendExact((char*)request.GetData(), request.GetDataLength()))
+									m_client->cl_connected = FALSE;
+							}
+						}
+						break;
 					default:
 						// unsupported or not implemented
 						break;
@@ -3942,7 +4370,8 @@ vncClientThread::run(void* arg)
 							delete[] wideStr;
 						}
 						// Get the server to update the local clipboard
-						m_server->UpdateLocalClipText(winStr);
+						if (!fViewOnly)
+							m_server->UpdateLocalClipText(winStr);
 
 						// Free the transformed clip text
 						delete[] winStr;
@@ -4056,10 +4485,14 @@ vncClientThread::run(void* arg)
 			{
 				map< pair<int, int>, pair<int, int> > resolutionMap;
 				DisplayMode flag = dmDisplay;
+				const int maxScreens = 16;
+				const int maxScreenDim = 16384;
+				bool validLayout = (msg.sdm.numberOfScreens <= maxScreens);
 				for (int i = 0; i < msg.sdm.numberOfScreens; i++) {
 					rfbExtDesktopScreen eds{};
 					if (!m_socket->ReadExact(((char*)&eds), sz_rfbExtDesktopScreen)) {
 						m_client->cl_connected = FALSE;
+						validLayout = false;
 						break;
 					}
 					int id = Swap32IfLE(eds.id);
@@ -4074,9 +4507,14 @@ vncClientThread::run(void* arg)
 					OutputDebugString(szText);
 #endif
 					//add some protection,
-					if (w * h <= 12582912)
+					if (w > maxScreenDim || h > maxScreenDim || (__int64)w * h > 12582912)
+						validLayout = false;
+					else
 						resolutionMap.insert(make_pair(make_pair(x, y), make_pair(w, h)));
 				}
+				m_client->m_lastDesktopSizeChangeError = validLayout ? rfbExtDesktopSize_Success : rfbExtDesktopSize_InvalidScreenLayout;
+				if (!validLayout)
+					break;
 #ifdef VIRTUAL_DISPLAY_SUPPORT
 				if (!m_server->m_virtualDisplaySupported)
 #endif
@@ -4084,11 +4522,13 @@ vncClientThread::run(void* arg)
 				// Only the first Viewer can set the resolution
 				// unless it's extended mode with a single monitor
 				// This way each viewer can add his own extended display
+				// View-only clients may not change the host's display layout
+				const bool fViewOnlySize = (!m_client->m_keyboardenabled || !m_client->m_pointerenabled);
 				m_client->m_singleExtendMode = (flag == dmExtendOnly);
 #ifdef VIRTUAL_DISPLAY_SUPPORT
-				if (m_server->virtualDisplay && !m_server->AreThereMultipleViewers())
+				if (!fViewOnlySize && m_server->virtualDisplay && !m_server->AreThereMultipleViewers())
 					m_server->virtualDisplay->attachDisplay(flag, resolutionMap, m_client->m_singleExtendMode, m_client->m_id, m_client->displayname);
-				else if (m_server->virtualDisplay && m_server->AreThereMultipleViewers() && m_client->m_singleExtendMode)
+				else if (!fViewOnlySize && m_server->virtualDisplay && m_server->AreThereMultipleViewers() && m_client->m_singleExtendMode)
 					m_server->virtualDisplay->attachDisplay(flag, resolutionMap, m_client->m_singleExtendMode, m_client->m_id, m_client->displayname);
 #endif
 				if (strlen(m_client->displayname) == 0)
@@ -4139,6 +4579,12 @@ vncClientThread::run(void* arg)
 				fUserOk = m_client->DoFTUserImpersonation();
 			}
 #endif // SC_20
+
+			if (settings->RunningFromExternalService() && settings->getFTUserImpersonation() &&
+				(!fUserOk || !CheckFTDesktop(NULL, true))) {
+				m_client->cl_connected = false;
+				break;
+			}
 
 			if (!m_client->m_keyboardenabled || !m_client->m_pointerenabled) fUserOk = false; //PGM
 
@@ -4194,10 +4640,21 @@ vncClientThread::run(void* arg)
 						*p = '\0';
 					}
 
-					// make a temp file name
-					strcpy_s(m_client->m_szFullDestName, make_temp_filename(m_client->m_szFullDestName).c_str());
+					// Validate, canonicalize, and make a temp file name
+					bool fPathOk = false;
+					std::string canonicalPath;
+					if (ValidateFileTransferPath(m_client->m_szFullDestName, settings->getFileTransferRoot(), canonicalPath))
+					{
+						fPathOk = true;
+						strcpy_s(m_client->m_szFullDestName, canonicalPath.c_str());
+						strcpy_s(m_client->m_szFullDestName, make_temp_filename(m_client->m_szFullDestName).c_str());
+					}
+					else
+					{
+						m_client->m_szFullDestName[0] = '\0';
+					}
 
-					DWORD dwDstSize = (DWORD)0; // Dummy size, actually a return value
+					DWORD dwDstSize = fPathOk ? (DWORD)0 : 0xFFFFFFFF; // Dummy size, actually a return value
 
 #if DEBUG_FT
 					{WCHAR _dbg[MAX_PATH*4]; MultiByteToWideChar(CP_UTF8,0,m_client->m_szFullDestName,-1,_dbg,MAX_PATH*4);
@@ -4273,8 +4730,13 @@ vncClientThread::run(void* arg)
 						// and create the zip accordingly. This way we can generate the checksums for it.
 						// m_client->CheckAndZipDirectoryForChecksuming(m_client->m_szFullDestName);
 
-						if (m_client->m_hPToken)
-							ImpersonateLoggedOnUser(m_client->m_hPToken); //need to set this thread's impersonation or can find mapped network or share files
+						if (m_client->m_hPToken) {
+							BOOL impersonated = ImpersonateLoggedOnUser(m_client->m_hPToken); //need to set this thread's impersonation or can find mapped network or share files
+							if (!impersonated) {
+								m_client->cl_connected = false;
+								break;
+							}
+						}
 
 						// Create Local Dest file
 						// Convert UTF-8 filename to Unicode for Chinese character support
@@ -4391,6 +4853,17 @@ vncClientThread::run(void* arg)
 					// sf@2004 - Delta Transfer
 					// Destination file already exists - the viewer sends the checksums
 				case rfbFileChecksums:
+					// Only accept checksums while a matching upload is pending.
+					// Without this, any authenticated client (even view-only,
+					// even with file transfer disabled) can make the server
+					// allocate and leak up to 100MB per message.
+					if (!settings->getEnableFileTransfer() || !fUserOk ||
+						!m_client->m_fFileDownloadRunning ||
+						m_client->m_hDestFile == NULL || m_client->m_hDestFile == INVALID_HANDLE_VALUE)
+					{
+						m_client->cl_connected = FALSE;
+						break;
+					}
 					m_socket->SetSendTimeout(settings->getftTimeout() * 1000);
 					m_client->cl_connected = m_client->ReceiveDestinationFileChecksums(Swap32IfLE(msg.ft.size), Swap32IfLE(msg.ft.length));
 					break;
@@ -4468,7 +4941,7 @@ vncClientThread::run(void* arg)
 					{
 						m_client->m_fFileUploadError = true;
 						m_client->m_fUserAbortedFileTransfer = true;
-						// m_client->FinishFileSending();
+						m_client->FinishFileSending();
 					}
 					else // Old method for File Transfer handshake perimssion (<= RC18)
 					{
@@ -4623,7 +5096,10 @@ vncClientThread::run(void* arg)
 						{
 							// Impersonate logged-in user so Shell APIs return the correct user's folders
 							// (e.g. Desktop/Downloads) when running as a service (SYSTEM account)
-							if (m_client->m_hPToken) ImpersonateLoggedOnUser(m_client->m_hPToken);
+							if (m_client->m_hPToken && !ImpersonateLoggedOnUser(m_client->m_hPToken)) {
+								m_client->cl_connected = false;
+								break;
+							}
 							LPITEMIDLIST pidl = nullptr;
 							LPMALLOC pMalloc = nullptr;
 							HRESULT hrMalloc = SHGetMalloc(&pMalloc);
@@ -4643,12 +5119,18 @@ vncClientThread::run(void* arg)
 							else
 								fShortError = true;
 							if (pMalloc) pMalloc->Release();
-							if (m_client->m_hPToken) RevertToSelf();
+							if (m_client->m_hPToken && !ImpersonateLoggedOnUser(m_client->m_hPToken)) {
+								m_client->cl_connected = false;
+								break;
+							}
 						}
 						else if (nFolder != -1)
 						{
 							// ANSI branch: original behaviour
-							if (m_client->m_hPToken) ImpersonateLoggedOnUser(m_client->m_hPToken);
+							if (m_client->m_hPToken && !ImpersonateLoggedOnUser(m_client->m_hPToken)) {
+								m_client->cl_connected = false;
+								break;
+							}
 							if (m_client->GetSpecialFolderPath(nFolder, szP))
 							{
 								if (szP[strlen(szP) - 1] != '\\') strcat_s(szP, "\\");
@@ -4656,7 +5138,31 @@ vncClientThread::run(void* arg)
 							}
 							else
 								fShortError = true;
-							if (m_client->m_hPToken) RevertToSelf();
+							if (m_client->m_hPToken && !ImpersonateLoggedOnUser(m_client->m_hPToken)) {
+								m_client->cl_connected = false;
+								break;
+							}
+						}
+
+						// Enforce the configured file-transfer root on directory listings:
+						// either the client-supplied path or the resolved special folder.
+						if (!fShortError)
+						{
+							std::string canonDir;
+							bool fValid;
+							if (nFolder == -1)
+								fValid = ValidateFileTransferPath(szDir, settings->getFileTransferRoot(), canonDir,
+																  fClientWantsUnicode ? CP_UTF8 : CP_ACP);
+							else if (fSpecialFolderResolvedW)
+							{
+								char szResolvedA[MAX_PATH * 4];
+								fValid = WideCharToMultiByte(CP_UTF8, 0, szDirW, -1, szResolvedA, sizeof(szResolvedA), NULL, NULL) > 0 &&
+										 ValidateFileTransferPath(szResolvedA, settings->getFileTransferRoot(), canonDir);
+							}
+							else
+								fValid = ValidateFileTransferPath(szDir, settings->getFileTransferRoot(), canonDir, CP_ACP);
+							if (!fValid)
+								fShortError = true;
 						}
 
 						strcat_s(szDir, "*");
@@ -4852,7 +5358,7 @@ vncClientThread::run(void* arg)
 					case rfbCDirCreate:
 					{
 						const UINT length = Swap32IfLE(msg.ft.length);
-						char szDir[MAX_PATH + 1];
+						char szDir[MAX_PATH * 3 + 1];
 						if (length > sizeof(szDir) - 1) break;
 
 						// Read in the Name of Dir to explore
@@ -4867,9 +5373,15 @@ vncClientThread::run(void* arg)
 						if (!settings->getEnableFileTransfer() || !fUserOk) break;
 						// Create the Dir
 						// Convert UTF-8 to Unicode for Chinese character support
+						// Enforce the configured file-transfer root on mkdir
 						WCHAR szDirW[MAX_PATH * 4];
-						MultiByteToWideChar(CP_UTF8, 0, szDir, -1, szDirW, MAX_PATH * 4);
-						BOOL fRet = CreateDirectoryW(szDirW, NULL);
+						BOOL fRet = FALSE;
+						std::string canonDirCreate;
+						if (ValidateFileTransferPath(szDir, settings->getFileTransferRoot(), canonDirCreate))
+						{
+							MultiByteToWideChar(CP_UTF8, 0, canonDirCreate.c_str(), -1, szDirW, MAX_PATH * 4);
+							fRet = CreateDirectoryW(szDirW, NULL);
+						}
 
 						rfbFileTransferMsg ft{};
 						ft.type = rfbFileTransfer;
@@ -4914,9 +5426,15 @@ vncClientThread::run(void* arg)
 
 						length = (UINT)(newname.length() + 1);
 						// Convert UTF-8 to Unicode for Chinese character support
+						// Enforce the configured file-transfer root on delete
 						WCHAR szFileW[MAX_PATH * 4];
-						MultiByteToWideChar(CP_UTF8, 0, szFile, -1, szFileW, MAX_PATH * 4);
-						BOOL fRet = DeleteFileOrDirectory(szFileW);
+						BOOL fRet = FALSE;
+						std::string canonFileDel;
+						if (ValidateFileTransferPath(szFile, settings->getFileTransferRoot(), canonFileDel))
+						{
+							MultiByteToWideChar(CP_UTF8, 0, canonFileDel.c_str(), -1, szFileW, MAX_PATH * 4);
+							fRet = DeleteFileOrDirectory(szFileW);
+						}
 
 						rfbFileTransferMsg ft{};
 						ft.type = rfbFileTransfer;
@@ -4961,11 +5479,18 @@ vncClientThread::run(void* arg)
 						*p = '*';
 
 						// Rename - use \\?\ prefix for long path support
+						// Enforce the configured file-transfer root on both names
 						WCHAR szCurrentNameW[MAX_PATH * 4];
 						WCHAR szNewNameW[MAX_PATH * 4];
-						MakeLongPath(szCurrentName, szCurrentNameW, MAX_PATH * 4);
-						MakeLongPath(szNewName, szNewNameW, MAX_PATH * 4);
-						BOOL fRet = MoveFileExW(szCurrentNameW, szNewNameW, MOVEFILE_REPLACE_EXISTING);
+						BOOL fRet = FALSE;
+						std::string canonCurName, canonNewName;
+						if (ValidateFileTransferPath(szCurrentName, settings->getFileTransferRoot(), canonCurName) &&
+							ValidateFileTransferPath(szNewName, settings->getFileTransferRoot(), canonNewName))
+						{
+							MakeLongPath(canonCurName.c_str(), szCurrentNameW, MAX_PATH * 4);
+							MakeLongPath(canonNewName.c_str(), szNewNameW, MAX_PATH * 4);
+							fRet = MoveFileExW(szCurrentNameW, szNewNameW, MOVEFILE_REPLACE_EXISTING);
+						}
 
 						rfbFileTransferMsg ft{};
 						ft.type = rfbFileTransfer;
@@ -5047,6 +5572,12 @@ vncClientThread::run(void* arg)
 		m_autoreconnectcounter_quit = true;
 		//needed to give autoreconnect (max 100) to quit
 		Sleep(200);
+	}
+
+	if (m_client->ThreadHandleCompressFolder) {
+		WaitForSingleObject(m_client->ThreadHandleCompressFolder, INFINITE);
+		CloseHandle(m_client->ThreadHandleCompressFolder);
+		m_client->ThreadHandleCompressFolder = NULL;
 	}
 
 	if (m_client->m_fFileDownloadRunning)
@@ -5265,6 +5796,7 @@ vncClient::vncClient() : m_clipboard(ClipboardSettings::defaultServerCaps), Send
 	m_wants_KeepAlive = false;
 #endif
 	m_session_supported = false;
+	m_supportsHighResolutionWheel = false;
 #ifdef FILETRANSFER_SUPPORT
 	m_fFileSessionOpen = false;
 	m_supportsUnicodeTextChat = false;
@@ -5302,6 +5834,11 @@ vncClient::~vncClient()
 {
 	cl_connected = false;
 	vnclog.Print(LL_INTINFO, VNCLOG("~vncClient() executing...\n"));
+	if (ThreadHandleCompressFolder) {
+		WaitForSingleObject(ThreadHandleCompressFolder, INFINITE);
+		CloseHandle(ThreadHandleCompressFolder);
+		ThreadHandleCompressFolder = NULL;
+	}
 
 	// the update thread must not run any longer when the socket etc. get deleted below
 	StopUpdateThread();
@@ -5403,10 +5940,10 @@ vncClient::~vncClient()
 		counter++;
 		if (counter == 30) break;
 	}
-	if (ThreadHandleCompressFolder) {
-		WaitForSingleObject(ThreadHandleCompressFolder, INFINITE);
-		CloseHandle(ThreadHandleCompressFolder);
-	}
+#ifdef FILETRANSFER_SUPPORT
+	if (m_hPToken)
+		CloseHandle(m_hPToken);
+#endif
 	if (simulateCursor)
 		delete simulateCursor;
 }
@@ -5674,6 +6211,12 @@ vncClient::UpdateClipText(const char* text)
 */
 
 #ifdef EXTENDED_CLIPBOARD_SUPPORT
+void vncClient::AcceptClipboardData(const ClipboardData& data)
+{
+	omni_mutex_lock l(GetUpdateLock(), 95);
+	m_clipboard.AcceptRemoteData(data);
+}
+
 // adzm - 2010-07 - Extended clipboard
 void
 vncClient::UpdateClipTextEx(ClipboardData& clipboardData, CARD32 overrideFlags)
@@ -5867,13 +6410,14 @@ vncClient::SendUpdate(rfb::SimpleUpdateTracker& update)
 		m_nScale = m_encodemgr.m_buffer->GetScale();
 		rfbExtDesktopSizeMsg edsHdr{};
 		rfbExtDesktopScreen eds{};
+		bool sizeUpdateSent = false;
 
 		if (m_use_ExtDesktopSize && m_firstExtDesktop) {
 			HDESK desktop = GetThreadDesktop(GetCurrentThreadId());
 			DWORD dummy;
 			char new_name[256]{};
 			if (GetUserObjectInformation(desktop, UOI_NAME, &new_name, 256, &dummy) &&
-				strcmp(new_name, "Default") == 0 && desktopSelector::InputDesktopSelected() != 2) {
+				strcmp(new_name, "Default") == 0) {
 				//Send ExtDesktopSize pseudo - rectangle to inform the client we support size changes through setDesktopSize
 				hdr.encoding = Swap32IfLE(rfbEncodingExtDesktopSize);
 				hdr.r.w = Swap16IfLE(m_encodemgr.m_buffer->m_desktop->m_scrinfo.framebufferWidth * m_nScale_viewer / m_nScale);
@@ -5903,6 +6447,7 @@ vncClient::SendUpdate(rfb::SimpleUpdateTracker& update)
 				m_socket->SendExact((char*)&eds, sizeof(eds));
 				m_use_ExtDesktopSize = false;
 				m_firstExtDesktop = false;
+				sizeUpdateSent = true;
 			}
 		}
 		else if (m_use_NewSWSize) {
@@ -5932,9 +6477,19 @@ vncClient::SendUpdate(rfb::SimpleUpdateTracker& update)
 				SendRFBMsgQueue(rfbFramebufferUpdate, (BYTE*)&header, sz_rfbFramebufferUpdateMsg);
 				m_socket->SendExact((char*)&hdr, sizeof(hdr));
 			}
+			sizeUpdateSent = true;
 		}
-		m_NewSWUpdateWaiting = false;
-		return TRUE;
+		if (sizeUpdateSent) {
+			m_NewSWUpdateWaiting = false;
+			return TRUE;
+		}
+		// The size-change rectangle could not be sent because the thread is not
+		// on the Default desktop (e.g. attached to a secure desktop). Keep the
+		// ExtendedDesktopSize update pending so it is retried once the Default
+		// desktop is back, and fall through so the queued image update is
+		// still sent.
+		if (!(m_use_ExtDesktopSize && m_firstExtDesktop))
+			m_NewSWUpdateWaiting = false;
 	}
 
 	// Find out how many rectangles in total will be updated
@@ -6646,6 +7201,19 @@ bool vncClient::ReceiveDestinationFileChecksums(int nSize, int nLen)
 	if (nLen < 0 || nLen > 104857600) // 100 MBytes max
 		return false;
 
+	// The client checksums cover the file it is uploading; a longer payload
+	// than that file can ever need is a protocol error.
+	if (nLen > 4 * (int)(m_dwFileSize / sz_rfbBlockSize) + 1024)
+		return false;
+
+	// Free any buffer from an earlier message before replacing it.
+	if (m_lpCSBuffer)
+	{
+		delete[] m_lpCSBuffer;
+		m_lpCSBuffer = NULL;
+		m_nCSBufferSize = 0;
+	}
+
 	m_lpCSBuffer = new char[nLen + 1];
 	if (m_lpCSBuffer == NULL)
 	{
@@ -6855,7 +7423,8 @@ bool vncClient::SendFileChunk()
 {
 	bool connected = true;
 	static DWORD lastYieldTime = 0;
-	
+	// Legacy viewers (pre FT_PROTO_VERSION_4) only allocate 8192+1024 bytes for their chunk buffer
+	const DWORD chunkSize = m_fClientSupportsUnicode ? sz_rfbBlockSize : 8192;
 	do
 	{
 		connected = true;
@@ -6872,7 +7441,7 @@ bool vncClient::SendFileChunk()
 				return connected;
 			}
 
-			int nRes = ReadFile(m_hSrcFile, m_pBuff, sz_rfbBlockSize, &m_dwNbBytesRead, NULL);
+			int nRes = ReadFile(m_hSrcFile, m_pBuff, chunkSize, &m_dwNbBytesRead, NULL);
 			if (!nRes && m_dwNbBytesRead != 0)
 			{
 				m_fFileUploadError = true;
@@ -6918,7 +7487,7 @@ bool vncClient::SendFileChunk()
 				{
 					// Compress the data
 					// (Compressed data can be longer if it was already compressed)
-					unsigned int nMaxCompSize = sz_rfbBlockSize + 1024; // TODO: Improve this...
+					unsigned int nMaxCompSize = chunkSize + 1024; // TODO: Improve this...
 					bool fCompressed = false;
 					if (m_fCompressionEnabled)
 					{
@@ -6977,6 +7546,11 @@ bool vncClient::SendFileChunk()
 		if (needYield) {
 			Sleep(1);  // Minimal yield to allow TCP buffers to drain and screen updates
 		}
+
+		// Let the client thread process pending viewer messages (e.g. rfbAbortFileTransfer);
+		// it resumes sending once they are handled.
+		if (connected && m_fFileUploadRunning && m_socket->ReadSelect(0))
+			break;
 
 		/*if (connected)
 		{
@@ -7111,6 +7685,17 @@ int vncClient::ZipPossibleDirectory(LPSTR szSrcFileName)
 		size_t nDirLen = wcslen(szDirNameW);
 		if (nDirLen >= 2) szDirNameW[nDirLen - 2] = L'\0'; // strip " ]"
 		*pw1 = L'\0'; // szPathW = "C:\parent\"
+
+		// The bracketed name is a single directory name, not a path: reject
+		// "..", separators and drive specifiers so "C:\Shared\[ .. ]" cannot
+		// escape the file-transfer root.
+		size_t nDirNameLen = wcslen(szDirNameW);
+		bool fBadDirName = (nDirNameLen == 0) ||
+			wcscmp(szDirNameW, L".") == 0 || wcscmp(szDirNameW, L"..") == 0 ||
+			szDirNameW[nDirNameLen - 1] == L'.' || szDirNameW[nDirNameLen - 1] == L' ' ||
+			wcspbrk(szDirNameW, L"\\/:*?\"<>|") != NULL;
+		if (fBadDirName)
+			return -1;
 
 		// Full source dir path and short path for ANSI zip library
 		WCHAR szSrcDirW[MAX_PATH * 4];
@@ -7247,6 +7832,23 @@ bool vncClient::UnzipPossibleDirectory(LPSTR szFileName)
 			vnclog.Print(0, _T("  Decoded dirname: %s\n"), szFinalDirNameW);
 		}
 
+		// Security: the final folder name comes from the client. It must be a
+		// single plain folder name - reject "..", path separators, drive
+		// specifiers and trailing dots/spaces before extracting anything.
+		UINT cpName = m_fClientSupportsUnicode ? CP_UTF8 : CP_ACP;
+		WCHAR szDirNameW2[MAX_PATH * 4];
+		MultiByteToWideChar(cpName, 0, szDirName, -1, szDirNameW2, MAX_PATH * 4);
+		const WCHAR* szEffectiveNameW = (wcslen(szFinalDirNameW) > 0) ? szFinalDirNameW : szDirNameW2;
+		if (!helper::IsSafeFileNameW(szEffectiveNameW))
+		{
+			vnclog.Print(0, _T("  REJECTED unsafe dir name: %s\n"), szEffectiveNameW);
+			m_fFileDownloadError = true;
+			WCHAR szZipDelW[MAX_PATH * 4];
+			MakeLongPath(szFileName, szZipDelW, MAX_PATH * 4);
+			DeleteFileW(szZipDelW);
+			return true;
+		}
+
 		// Use a short ASCII temp name for extraction, then rename to Unicode
 		char szExtractName[64];
 		sprintf_s(szExtractName, "UVNCTMP%08X", GetTickCount());
@@ -7296,16 +7898,24 @@ bool vncClient::UnzipPossibleDirectory(LPSTR szFileName)
 				wcscpy_s(szParentW, szFileNameW);
 				WCHAR* pp2 = wcsrchr(szParentW, L'\\');
 				if (pp2) *(pp2 + 1) = L'\0';
-				if (wcslen(szFinalDirNameW) > 0)
-					_snwprintf_s(szFinalPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentW, szFinalDirNameW);
-				else
+				_snwprintf_s(szFinalPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentW, szEffectiveNameW);
+
+				// Security: the resolved destination must be a direct child
+				// of the destination folder.
+				BOOL bMoved = FALSE;
+				if (helper::IsDirectChildPathW(szParentW, szFinalPathW))
 				{
-					WCHAR szDirNameW2[MAX_PATH * 4];
-					MultiByteToWideChar(cp, 0, szDirName, -1, szDirNameW2, MAX_PATH * 4);
-					_snwprintf_s(szFinalPathW, MAX_PATH * 4, _TRUNCATE, L"%s%s", szParentW, szDirNameW2);
+					bMoved = MoveFileW(szExtractPathW, szFinalPathW);
+					if (!bMoved)
+					{
+						// Destination folder already exists: merge extracted content into it
+						DWORD dwDstAttr = GetFileAttributesW(szFinalPathW);
+						if (dwDstAttr != INVALID_FILE_ATTRIBUTES && (dwDstAttr & FILE_ATTRIBUTE_DIRECTORY))
+							bMoved = helper::MoveDirContentsInto(szExtractPathW, szFinalPathW) ? TRUE : FALSE;
+					}
 				}
-				
-				BOOL bMoved = MoveFileW(szExtractPathW, szFinalPathW);
+				if (!bMoved)
+					m_fFileDownloadError = true;
 			}
 		}
 		else
@@ -7353,18 +7963,17 @@ bool vncClient::DoFTUserImpersonation()
 	vnclog.Print(LL_INTERR, VNCLOG("%%%%%%%%%%%%% vncClient::DoFTUserImpersonation - Call\n"));
 	omni_mutex_lock l(GetUpdateLock(), 103);
 
-	if (m_fFileDownloadRunning) 
-		return true;
-	if (m_fFileUploadRunning) 
-		return true;
-	if (m_fFTUserImpersonatedOk) 
-		return true;
+	if (m_fFTUserImpersonatedOk)
+		return m_hPToken && ImpersonateLoggedOnUser(m_hPToken);
+	if (m_fFileDownloadRunning || m_fFileUploadRunning)
+		return !settings->RunningFromExternalService();
 	// if we're already impersonating the user and have a session open, do nothing.
 	if (m_fFileSessionOpen && m_fFTUserImpersonatedOk)
 		return true;
 
 	vnclog.Print(LL_INTERR, VNCLOG("%%%%%%%%%%%%% vncClient::DoFTUserImpersonation - 1\n"));
 	bool fUserOk = true;
+	bool impersonated = false;
 
 	if (processHelper::IsWSLocked())
 	{
@@ -7378,14 +7987,32 @@ bool vncClient::DoFTUserImpersonation()
 	vnclog.Print(LL_INTERR, VNCLOG("%%%%%%%%%%%%% vncClient::DoFTUserImpersonation - currentUser = %s\n"), username);
 	if (strcmp(username, "") != 0)
 	{
-		m_hPToken = DesktopUsersToken::getInstance()->getDesktopUsersToken();
+		if (!RevertToSelf()) {
+			cl_connected = false;
+			return false;
+		}
+		if (m_hPToken)
+			CloseHandle(m_hPToken);
+		m_hPToken = NULL;
+		if (settings->RunningFromExternalService()) {
+			DWORD sessionId = 0;
+			if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId))
+				WTSQueryUserToken(sessionId, &m_hPToken);
+		}
+		else {
+			HANDLE desktopToken = DesktopUsersToken::getInstance()->getDesktopUsersToken();
+			if (desktopToken)
+				DuplicateHandle(GetCurrentProcess(), desktopToken, GetCurrentProcess(), &m_hPToken,
+					0, FALSE, DUPLICATE_SAME_ACCESS);
+		}
 
 		if (!m_hPToken) {
 			vnclog.Print(LL_INTERR, VNCLOG("%%%%%%%%%%%%% vncClient::DoFTUserImpersonation - OpenProcessToken Error\n"));
 			fUserOk = false;
 		}
 		else {
-			if (!ImpersonateLoggedOnUser(m_hPToken))
+			impersonated = ImpersonateLoggedOnUser(m_hPToken) != FALSE;
+			if (!impersonated)
 			{
 				vnclog.Print(LL_INTERR, VNCLOG("%%%%%%%%%%%%% vncClient::DoFTUserImpersonation - ImpersonateLoggedOnUser Failed\n"));
 				fUserOk = false;
@@ -7405,7 +8032,11 @@ bool vncClient::DoFTUserImpersonation()
 
 	if (fUserOk)
 		m_lLastFTUserImpersonationTime = GetTimeFunction();
-	m_fFTUserImpersonatedOk = fUserOk;
+	m_fFTUserImpersonatedOk = impersonated;
+	if (!impersonated && m_hPToken) {
+		CloseHandle(m_hPToken);
+		m_hPToken = NULL;
+	}
 	return fUserOk;
 }
 
@@ -7426,8 +8057,13 @@ void vncClient::UndoFTUserImpersonation()
 	if (lTime - m_lLastFTUserImpersonationTime < 10000) return;
 	omni_mutex_lock l(GetUpdateLock(), 104);
 	vnclog.Print(LL_INTERR, VNCLOG("%%%%%%%%%%%%% vncClient::UNDoFTUserImpersonation - Impersonationtoken exists\n"));
-	RevertToSelf();
+	if (!RevertToSelf()) {
+		cl_connected = false;
+		return;
+	}
 	m_fFTUserImpersonatedOk = false;
+	if (m_hPToken)
+		CloseHandle(m_hPToken);
 	m_hPToken = 0;
 }
 #endif // SC_20
@@ -7541,12 +8177,29 @@ void vncClient::NotifyPluginStreamingSupport()
 #endif
 
 #ifdef FILETRANSFER_SUPPORT
+struct FTCompressionContext
+{
+	vncClient* client;
+	HANDLE token = NULL;
+	bool validateUser;
+
+	~FTCompressionContext()
+	{
+		if (token)
+			CloseHandle(token);
+		client->m_fCompressionRunning.store(false);
+	}
+};
+
 DWORD WINAPI CompressFolder(LPVOID lpParam)
 {
-	vncClient* client = (vncClient*)lpParam;
-	if (client->m_hPToken)
-		ImpersonateLoggedOnUser(client->m_hPToken); //need to set this thread's impersonation or can find mapped network or share files
-	int nDirZipRet = client->ZipPossibleDirectory(client->m_szSrcFileName);
+	std::unique_ptr<FTCompressionContext> context(static_cast<FTCompressionContext*>(lpParam));
+	vncClient* client = context->client;
+	bool impersonated = !context->token ||
+		ImpersonateLoggedOnUser(context->token); //need to set this thread's impersonation or can find mapped network or share files
+	int nDirZipRet = -1;
+	if (impersonated && (!context->validateUser || CheckFTDesktop(NULL, true)))
+		nDirZipRet = client->ZipPossibleDirectory(client->m_szSrcFileName);
 	if (client->m_socket)
 		return client->filetransferrequestPart2(nDirZipRet);
 	return 0;
@@ -7554,8 +8207,16 @@ DWORD WINAPI CompressFolder(LPVOID lpParam)
 
 int  vncClient::filetransferrequestPart1(rfbClientToServerMsg msg, bool fUserOk)
 {
-	if (ThreadHandleCompressFolder != NULL)
-		return 0;
+	if (ThreadHandleCompressFolder != NULL) {
+		if (m_fCompressionRunning.load() ||
+			WaitForSingleObject(ThreadHandleCompressFolder, INFINITE) != WAIT_OBJECT_0) {
+			cl_connected = false;
+			return 0;
+		}
+		CloseHandle(ThreadHandleCompressFolder);
+		ThreadHandleCompressFolder = NULL;
+	}
+	bool fRejected = false;
 	{
 		omni_mutex_lock ll(GetUpdateLock(), 90);
 		m_fCompressionEnabled = (Swap32IfLE(msg.ft.size) == 1);
@@ -7568,9 +8229,31 @@ int  vncClient::filetransferrequestPart1(rfbClientToServerMsg msg, bool fUserOk)
 			return 0;
 		if (!settings->getEnableFileTransfer() || !fUserOk)
 			return 0;
+		// Enforce the configured file-transfer root on downloads as well.
+		// Directory requests arrive as <path>\[ <name> ]; canonicalizing the
+		// full request still pins the target inside the root.
+		std::string canonicalPath;
+		if (ValidateFileTransferPath(m_szSrcFileName, settings->getFileTransferRoot(), canonicalPath))
+			strcpy_s(m_szSrcFileName, canonicalPath.c_str());
+		else
+			fRejected = true;
 	}
+	if (fRejected)
+		return filetransferrequestPart2(-1);
+	std::unique_ptr<FTCompressionContext> context(new FTCompressionContext);
+	context->client = this;
+	context->validateUser = settings->RunningFromExternalService() && settings->getFTUserImpersonation();
+	m_fCompressionRunning.store(true);
+	if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
+		TRUE, &context->token) && (GetLastError() != ERROR_NO_TOKEN || context->validateUser))
+		return filetransferrequestPart2(-1);
 	DWORD dwTId;
-	ThreadHandleCompressFolder = CreateThread(NULL, 0, CompressFolder, this, 0, &dwTId);
+	FTCompressionContext* workerContext = context.release();
+	ThreadHandleCompressFolder = CreateThread(NULL, 0, CompressFolder, workerContext, 0, &dwTId);
+	if (!ThreadHandleCompressFolder) {
+		delete workerContext;
+		return filetransferrequestPart2(-1);
+	}
 	return 1;
 }
 
@@ -7599,9 +8282,7 @@ int  vncClient::filetransferrequestPart2(int nDirZipRet)
 		m_fFileUploadError = true;
 		m_fFileUploadRunning = false;
 		FTUploadFailureHook();
-		if (ThreadHandleCompressFolder)
-			CloseHandle(ThreadHandleCompressFolder);
-		ThreadHandleCompressFolder = NULL;
+		m_fCompressionRunning.store(false);
 		return 0;
 	}
 
@@ -7701,16 +8382,12 @@ int  vncClient::filetransferrequestPart2(int nDirZipRet)
 	{
 		//vnclog.Print(LL_INTINFO, VNCLOG("*** File Transfer: Wrong Src File size. Abort!\n"));
 		FTUploadFailureHook();
-		if (ThreadHandleCompressFolder)
-			CloseHandle(ThreadHandleCompressFolder);
-		ThreadHandleCompressFolder = NULL;
+		m_fCompressionRunning.store(false);
 		return 0;
 	}
 
 	FTUploadStartHook();
-	if (ThreadHandleCompressFolder)
-		CloseHandle(ThreadHandleCompressFolder);
-	ThreadHandleCompressFolder = NULL;
+	m_fCompressionRunning.store(false);
 	return 0;
 }
 #endif

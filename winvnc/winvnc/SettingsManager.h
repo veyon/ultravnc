@@ -40,6 +40,7 @@ public:
 #ifdef FILETRANSFER_SUPPORT
 	BOOL getEnableFileTransfer() { return m_pref_EnableFileTransfer; };
 	BOOL getFTUserImpersonation() { return m_pref_FTUserImpersonation; };
+	char* getFileTransferRoot() { return m_pref_FileTransferRoot; };
 #endif
 	BOOL getPrimary() { return m_pref_Primary; };
 	BOOL getSecondary() { return m_pref_Secondary; };
@@ -67,6 +68,13 @@ public:
 	BOOL getHTTPConnect() { return m_pref_EnableHTTPConnect; };
 	void setEnableConnections(bool value) { m_pref_EnableConnection = value; };
 	void setHTTPConnect(bool value) { m_pref_EnableHTTPConnect = value; };
+
+	BOOL getEnableTLS()                { return m_pref_EnableTLS; };
+	void setEnableTLS(BOOL v)          { m_pref_EnableTLS = v; };
+	LONG getTLSPort()                  { return m_pref_TLSPort; };
+	void setTLSPort(LONG v)            { m_pref_TLSPort = v; };
+	const char* getTLSCertThumbprint() { return m_pref_TLSCertThumbprint; };
+	void setTLSCertThumbprint(const char* v) { strncpy_s(m_pref_TLSCertThumbprint, v, 40); m_pref_TLSCertThumbprint[40] = 0; };
 	BOOL getEnableRemoteInputs() { return m_pref_EnableRemoteInputs; };
 	BOOL getDisableLocalInputs() { return m_pref_DisableLocalInputs; };
 	BOOL getEnableJapInput() { return m_pref_EnableJapInput; };
@@ -76,6 +84,8 @@ public:
 	BOOL getClearconsole() { return m_pref_clearconsole; };
 	char* getPasswd() { return m_pref_passwd; };
 	char* getPasswdViewOnly() { return m_pref_passwdViewOnly; };
+	bool isPasswdSet() const;
+	bool isPasswdViewOnlySet() const;
 	BOOL getAutoPortSelect() { return m_pref_AutoPortSelect; };
 	LONG getPortNumber() { return m_pref_PortNumber; };
 	LONG getHttpPortNumber() { return m_pref_HttpPortNumber; };
@@ -130,6 +140,7 @@ public:
 #ifdef FILETRANSFER_SUPPORT
 	void setEnableFileTransfer(BOOL value) { m_pref_EnableFileTransfer = value; };
 	void setFTUserImpersonation(BOOL value) { m_pref_FTUserImpersonation = value; };
+	void setFileTransferRoot(char* value) { strcpy_s(m_pref_FileTransferRoot, value); };
 #endif
 	void setAutoPortSelect(BOOL value) { m_pref_AutoPortSelect = value; };
 	void setPortNumber(LONG port) { m_pref_PortNumber = port; };
@@ -174,11 +185,15 @@ public:
 
 	void setPasswd(const char* passwd)
 	{
-		memcpy(m_pref_passwd, passwd, MAXPWLEN);
+		memset(m_pref_passwd, 0, sizeof(m_pref_passwd));
+		if (passwd && passwd[0] != '\0')
+			memcpy(m_pref_passwd, passwd, MAXPWLEN);
 	}
 	void setPasswdViewOnly(const char* passwd)
 	{
-		memcpy(m_pref_passwdViewOnly, passwd, MAXPWLEN);
+		memset(m_pref_passwdViewOnly, 0, sizeof(m_pref_passwdViewOnly));
+		if (passwd && passwd[0] != '\0')
+			memcpy(m_pref_passwdViewOnly, passwd, MAXPWLEN);
 	}
 
 #ifdef DSM_SUPPORT
@@ -319,6 +334,10 @@ private:
 	BOOL m_pref_EnableConnection;
 	BOOL m_pref_EnableHTTPConnect;
 
+	BOOL m_pref_EnableTLS;
+	LONG m_pref_TLSPort;
+	char m_pref_TLSCertThumbprint[41];
+
 	BOOL m_pref_AutoPortSelect;
 	LONG m_pref_PortNumber;
 	LONG m_pref_HttpPortNumber;
@@ -347,6 +366,7 @@ private:
 #ifdef FILETRANSFER_SUPPORT
 	BOOL m_pref_EnableFileTransfer;
 	BOOL m_pref_FTUserImpersonation;
+	char m_pref_FileTransferRoot[MAX_PATH * 4];
 #endif
 	BOOL m_pref_EnableBlankMonitor;
 	BOOL m_pref_BlankInputsOnly;
