@@ -387,7 +387,10 @@ bool vncDesktopThread::handle_display_change(HANDLE& threadHandle, rfb::Region2D
 			// JnZn558
 			else {
 				if (m_desktop->m_old_monitor != m_desktop->m_current_monitor) {
-					monitor_changed = true;
+					// Veyon: the initial update toggles m_old_monitor to MULTI_MON_ALL, which must not trigger
+					// a full reinitialization of the desktop (as before 1.8.3.x)
+					if (m_desktop->m_old_monitor != MULTI_MON_ALL)
+						monitor_changed = true;
 					m_desktop->m_old_monitor = m_desktop->m_current_monitor;
 				}
 			}
